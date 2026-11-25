@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -648,3 +649,37 @@ def test_upload_destination_that_is_not_a_dataset_counts_as_none(export):
 
     # Assert
     assert [dataset.name for dataset in export.created] == ["My export"]
+
+
+def _fail_to_label(*_args, **_kwargs):
+    raise RuntimeError("labelling the dataset failed")
+
+
+@pytest.mark.parametrize(
+    ("label", "outcome"),
+    [
+        pytest.param(main_mod.label_dataset, nullcontext(), id="succeeds"),
+        pytest.param(
+            _fail_to_label, pytest.raises(RuntimeError, match="labelling the dataset failed"),
+            id="fails-after-uploading",
+        ),
+    ],
+)
+def test_no_spool_file_is_uploaded_or_left_behind_by_an_export(export, monkeypatch, label, outcome):
+    """The episodes' spool files are scratch space: never uploaded, and gone once the run ends."""
+    # Arrange
+    # A worker killed mid-episode leaves its spool file behind; the first event's spool file, kept, stands in for it.
+    monkeypatch.setattr(main_mod.SpoolWriter, "discard", main_mod.SpoolWriter.close)
+    # The new dataset is labelled after its files are uploaded, so a failure there leaves an uploaded export.
+    monkeypatch.setattr(main_mod, "label_dataset", label)
+
+    # Act
+    with outcome:
+        export(roboto.CollectionResourceType.Event, _event_sources(0, 1), episode_cache="true")
+
+    # Assert
+    (dataset,) = export.created
+    assert "meta/info.json" in dataset.files
+    assert [path for path in dataset.files if path.endswith(".spool") or "_spool" in path.split("/")] == []
+    left = [p for p in export.harness.tmp_path.glob("iv_*/**/*") if p.suffix == ".spool" or p.name == "_spool"]
+    assert left == []
