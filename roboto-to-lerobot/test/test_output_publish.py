@@ -1,10 +1,12 @@
 """Where an export goes, and how its files and labels get there."""
+import json
 import pathlib
 from types import SimpleNamespace
 
 import pytest
 from roboto.exceptions import RobotoNotFoundException
 from roboto_to_lerobot.output_publish import (
+    DEFAULT_OUTPUT_TAGS,
     OutputDestination,
     label_dataset,
     parse_custom_fields,
@@ -156,3 +158,11 @@ def test_new_dataset_named_after_a_long_collection_name_fits_the_dataset_name_li
 def test_repo_id_ends_with_the_dataset_id():
     assert repo_id("Arm v2: Pick & Place", "ds_abc") == "roboto/arm-v2-pick-place-ds_abc"
     assert repo_id("***", "ds_abc") == "roboto/ds_abc"
+
+
+def test_action_json_declares_the_default_output_tags_the_action_applies():
+    """Roboto applies action.json's default; the action applies the same one when the parameter is absent."""
+    action = json.loads((pathlib.Path(__file__).parents[1] / "action.json").read_text())
+    (output_tags,) = [p for p in action["parameters"] if p["name"] == "output_tags"]
+
+    assert output_tags["default"] == DEFAULT_OUTPUT_TAGS

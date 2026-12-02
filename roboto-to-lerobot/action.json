@@ -19,8 +19,9 @@
         },
         {
             "name": "output_tags",
-            "description": "Comma-separated tags to add to the output dataset once the converted files are uploaded, for example to start a trigger on dataset.tag_added. A tag the dataset already has is removed and added again so its trigger fires.",
-            "required": false
+            "description": "Comma-separated tags to add to the output dataset once the converted files are uploaded, for example to start a trigger on dataset.tag_added. Defaults to 'lerobot,derived': 'lerobot' marks a dataset that holds a LeRobot dataset, and 'derived' one produced from other data in Roboto rather than a source recording. A value replaces the default rather than adding to it; set it empty to apply no tags. A tag the dataset already has is removed and added again so its trigger fires. A dry run applies no tags.",
+            "required": false,
+            "default": "lerobot,derived"
         },
         {
             "name": "output_custom_fields",

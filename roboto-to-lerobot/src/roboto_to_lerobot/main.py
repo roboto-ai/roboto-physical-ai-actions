@@ -62,6 +62,7 @@ from .lerobot import generate_frames, materialize_deferred
 from .logger import logger
 from .merge_v21 import merge_v21_entries
 from .output_publish import (
+    DEFAULT_OUTPUT_TAGS,
     EXPORT_COMPLETE,
     LEROBOT_ROOT,
     clear_output_dir,
@@ -1928,7 +1929,8 @@ def main(context: roboto.InvocationContext) -> None:
     video_encoding = LeRobotWriter.resolve_video_encoding(_parse_video_overrides(context))
     logger.info("Video encoder settings: %s", video_encoding or "fixed by lerobot")
     subtask_events = parse_event_patterns(context.get_optional_parameter("subtask_events"))
-    output_tags = parse_tags(context.get_optional_parameter("output_tags"))
+    # Set but empty, ``output_tags`` applies no tags.
+    output_tags = parse_tags(context.get_optional_parameter("output_tags", DEFAULT_OUTPUT_TAGS))
     output_custom_fields = parse_custom_fields(context.get_optional_parameter("output_custom_fields"))
     contract, contract_asset_path, contract_sha256, contract_local_path = _load_contract_from_assets(context)
     episode_cache = _open_episode_cache(context)

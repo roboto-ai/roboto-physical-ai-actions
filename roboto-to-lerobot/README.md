@@ -98,7 +98,7 @@ $ .venv/bin/roboto users whoami
 | `collection_id` | yes      | —       | ID of a Roboto Collection whose `resource_type` is `event` or `session`. Each event or session in the collection becomes one episode in the output dataset. A session's window is its aggregate time bounds; a session without bounds falls back to the windows it holds of its files, or to the span of the contract topics on them. Sessions that re-anchor a file with a `unix_epoch_offset_ns` are rejected. The collection's version observed at invocation time is recorded in the output manifest for reproducibility. For session collections, each `episode_to_event` / `skipped_events` entry in the manifest carries `session_id` and `source_dataset_ids`, with `event_id` set to `null`. |
 | `contract`      | yes      | —       | Path of the contract YAML in the org's assets, such as `lerobot-contracts/my_robot.yaml`. Describes the topics, alignment, and transforms used to build each episode. See [CONTRACT.md](CONTRACT.md) for the full schema, or [`contract_demo_reassemble.yaml`](example_notebook/contract_demo_reassemble.yaml) for a worked example. The run fails before converting if no file is at that path, or if asset storage is not enabled for your org. Every export archives the contract's bytes and records its path and sha256. |
 | `new_dataset_name` | no    | `LeRobot export of <collection name>` | Name of the new dataset the export fills when the invocation has no upload destination, at most 120 characters. Every export creates its own dataset, even when another dataset has the same name. Setting it to an empty or blank value, or together with an upload destination, fails the run before converting. See [Output](#output). |
-| `output_tags`   | no       | — | Comma-separated tags for the output dataset, applied once the converted files are uploaded, so a `dataset.tag_added` trigger sees the whole dataset. A tag the dataset already has is removed and added again so its trigger fires. Check which triggers in your org fire on a tag before using it. |
+| `output_tags`   | no       | `lerobot,derived` | Comma-separated tags for the output dataset, applied once the converted files are uploaded, so a `dataset.tag_added` trigger sees the whole dataset. `lerobot` marks a dataset that holds a LeRobot dataset, and `derived` one produced from other data in Roboto rather than a source recording. A value replaces the default rather than adding to it; set it empty (`--parameter output_tags=`) to apply no tags. A tag the dataset already has is removed and added again so its trigger fires. Check which triggers in your org fire on a tag before using it. |
 | `output_custom_fields` | no | — | Comma-separated `name=value` pairs to set as custom fields of the output dataset, applied with `output_tags` once the converted files are uploaded, for example `robot=arm_v2,site=lab_a`. Each entry splits at its first `=`, and whitespace around names and values is dropped, so a value may contain `=` but not a comma; an entry without a name or a value fails the run before converting. Values are sent as text, so they suit String, Enum and Timestamp fields. A field your org has not defined for datasets, or a value it rejects, is logged as a warning, which the default log level hides (pass `--log-level warning` or `info`), and the export still succeeds. |
 | `subtask_events` | no      | every event | Which events on a session become its episode's sub-tasks, by event name or tag: comma-separated glob patterns on the name, or on the tags when written `tag:<glob>`, where a leading `!` excludes. `grasp*,lift` uses only those events; `!qa/*` uses every event except those under `qa/`; `tag:subtask` uses the events tagged `subtask`; `grasp*,!tag:qa` uses the `grasp*` events not tagged `qa`. See [Session collections and sub-tasks](#session-collections-and-sub-tasks). |
 | `pool_size`     | no       | auto-sized | Worker processes that read and process events in parallel, per shard. Left unset it auto-sizes to `min(16, cpu_count / shard_count)` — on the default 16-vCPU compute with `shard_count=3` that is `5`. Any explicit value is used verbatim and is not capped. |
@@ -263,12 +263,17 @@ which is the entry's name, and `status`. Every file of the export gets
 `collection_resource_type` and `lerobot_version` in its own metadata. The
 `<invocation id>/combined/meta/info.json` file's metadata also gets a
 `lerobot` object whose `repo_id` is `<dataset id>/<invocation id>`. The
-dataset gets no `status`. Without `output_tags` or `output_custom_fields`,
-the runtime uploads the export after the action exits; with either, the
-action uploads it itself first, then labels the dataset.
+dataset gets no `status`. With tags or custom fields to apply, which the
+default `output_tags` gives, the action uploads the export itself first,
+then labels the dataset; with neither (`output_tags` set empty and no
+`output_custom_fields`), the runtime uploads the export after the action
+exits.
 
 **Labels.** `output_tags` and `output_custom_fields` are applied to the
-output dataset, in either case, once every file of the export is in it. A
+output dataset, in either case, once every file of the export is in it.
+Unless `output_tags` says otherwise, the dataset is tagged `lerobot` (it
+holds a LeRobot dataset) and `derived` (it was produced from other data in
+Roboto, not recorded). A
 custom field that is not set logs a warning, which the default log level
 hides (pass `--log-level warning` or `info`).
 

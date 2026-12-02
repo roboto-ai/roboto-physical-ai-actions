@@ -36,6 +36,10 @@ RECORDS_FOLDER = "roboto"
 # dataset left ``uploading`` holds an interrupted export.
 EXPORT_UPLOADING = "uploading"
 EXPORT_COMPLETE = "complete"
+# The output dataset's tags when ``output_tags`` is unset: it holds a LeRobot
+# dataset, made from other data in Roboto rather than recorded. action.json
+# declares the same default, which Roboto applies before the action starts.
+DEFAULT_OUTPUT_TAGS = "lerobot,derived"
 
 
 @dataclass(frozen=True)

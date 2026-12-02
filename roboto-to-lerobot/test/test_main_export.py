@@ -43,6 +43,9 @@ _CONTRACT_ASSET = "lerobot-contracts/test_arm.yaml"
 _COLLECTION_NAME = "Pick and place"
 # The custom fields the test org defines for datasets.
 _ORG_CUSTOM_FIELDS = {"robot"}
+# Export into an existing dataset with no labels to apply, so the runtime
+# uploads the export after the action exits and its staged files stay to read.
+_RUNTIME_UPLOAD = {"upload_destination": "ds_existing", "output_tags": ""}
 
 
 class _FakeDataset:
@@ -139,8 +142,8 @@ class _Context:
     def get_parameter(self, name: str) -> str:
         return self._parameters[name]
 
-    def get_optional_parameter(self, name: str) -> str | None:
-        return self._parameters.get(name)
+    def get_optional_parameter(self, name: str, default_value: str | None = None) -> str | None:
+        return self._parameters.get(name, default_value)
 
 
 @pytest.fixture
@@ -234,9 +237,9 @@ def test_session_collection_exports_through_the_cache_with_subtasks_and_session_
     ]
 
     # Act
-    export(roboto.CollectionResourceType.Session, sessions, upload_destination="ds_existing", episode_cache="true")
+    export(roboto.CollectionResourceType.Session, sessions, **_RUNTIME_UPLOAD, episode_cache="true")
     out = export(
-        roboto.CollectionResourceType.Session, sessions, upload_destination="ds_existing", episode_cache="true",
+        roboto.CollectionResourceType.Session, sessions, **_RUNTIME_UPLOAD, episode_cache="true",
     ).staging
 
     # Assert
@@ -273,7 +276,7 @@ def test_subtasks_stay_on_their_frames_when_an_episode_drops_frames_at_its_start
 
     # Act
     out = export(
-        roboto.CollectionResourceType.Session, [session], upload_destination="ds_existing", episode_cache="true",
+        roboto.CollectionResourceType.Session, [session], **_RUNTIME_UPLOAD, episode_cache="true",
     ).staging
 
     # Assert
@@ -295,7 +298,7 @@ def test_event_collection_exports_with_event_ids_and_no_session_fields(export):
     events = _event_sources(0, 1)
 
     # Act
-    out = export(roboto.CollectionResourceType.Event, events, upload_destination="ds_existing").staging
+    out = export(roboto.CollectionResourceType.Event, events, **_RUNTIME_UPLOAD).staging
 
     # Assert
     assert _lineage(out) == [(None, "ev_0", _DS, False), (None, "ev_1", _DS, False)]
@@ -437,7 +440,7 @@ def test_export_into_the_upload_destination_keeps_the_invocation_folder(export):
     # Act
     context = export(
         roboto.CollectionResourceType.Event, _event_sources(0, 1), episode_cache="true",
-        upload_destination="ds_existing",
+        **_RUNTIME_UPLOAD,
     )
 
     # Assert
@@ -498,12 +501,12 @@ def test_cached_episodes_of_another_robot_type_are_converted_again(export):
     export.session_devices["se_0"] = ["robot_a"]
     export.device_types["robot_a"] = "dt_arm"
     sessions = _session_sources(0)
-    export(roboto.CollectionResourceType.Session, sessions, upload_destination="ds_existing", episode_cache="true")
+    export(roboto.CollectionResourceType.Session, sessions, **_RUNTIME_UPLOAD, episode_cache="true")
 
     # Act
     export.device_types["robot_a"] = "dt_gripper"
     out = export(
-        roboto.CollectionResourceType.Session, sessions, upload_destination="ds_existing", episode_cache="true",
+        roboto.CollectionResourceType.Session, sessions, **_RUNTIME_UPLOAD, episode_cache="true",
     ).staging
 
     # Assert
@@ -547,6 +550,24 @@ def test_labels_are_applied_after_the_upload_and_an_undefined_custom_field_only_
     ]
 
 
+@pytest.mark.parametrize("upload_destination", [None, "ds_existing"], ids=["new-dataset", "existing-dataset"])
+@pytest.mark.parametrize(
+    ("parameters", "tags"), [({}, ["lerobot", "derived"]), ({"output_tags": ""}, [])], ids=["unset", "empty"],
+)
+def test_output_dataset_is_tagged_lerobot_and_derived_unless_output_tags_is_set(
+    export, upload_destination, parameters, tags,
+):
+    # Act
+    export(
+        roboto.CollectionResourceType.Event, _event_sources(0), episode_cache="true",
+        upload_destination=upload_destination, **parameters,
+    )
+
+    # Assert
+    dataset = export.created[0] if upload_destination is None else export.existing[upload_destination]
+    assert dataset.tags == tags
+
+
 def test_dry_run_creates_no_dataset_and_applies_no_labels(export):
     """As with ``output_tags``, a dry run leaves the export in the output directory and changes nothing in Roboto."""
     # Act
@@ -585,11 +606,12 @@ def test_dry_run_leaves_the_upload_destination_untouched(export):
     # Act
     context = export(
         roboto.CollectionResourceType.Event, _event_sources(0), episode_cache="true", dry_run=True,
-        upload_destination="ds_existing", output_tags="lerobot_complete", output_custom_fields="robot=arm_v2",
+        upload_destination="ds_existing", output_custom_fields="robot=arm_v2",
     )
 
     # Assert
     dataset = export.existing["ds_existing"]
+    # Not even the default tags.
     assert (dataset.metadata, dataset.tags, dataset.custom_fields, dataset.files) == ({}, [], {}, {})
     # The runtime would apply file stamps to the dataset after the action exits.
     assert context.file_changeset_manager.fields == {}
