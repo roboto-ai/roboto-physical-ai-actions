@@ -18,8 +18,10 @@
 # is ordinary invoke-local behaviour.
 #
 # Usage:
-#   ./scripts/invoke_local.sh --variant v2_1 --dataset=ds_xxx --dry-run
-#   ./scripts/invoke_local.sh --variant v2_1 --skip-build --dataset=ds_xxx
+#   ./scripts/invoke_local.sh --variant v2_1 --dry-run \
+#       --parameter collection_id=<id> --parameter contract=lerobot-contracts/x.yaml
+#   ./scripts/invoke_local.sh --variant v2_1 --skip-build --dry-run \
+#       --parameter collection_id=<id> --parameter contract=lerobot-contracts/x.yaml
 #
 # --variant defaults to v3_0. Every other argument is forwarded verbatim to
 # `roboto actions invoke-local`. --skip-build reuses an already-built variant
@@ -47,7 +49,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            sed -n '3,27p' "$0"
+            sed -n '3,28p' "$0"
             exit 0
             ;;
         *)

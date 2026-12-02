@@ -23,7 +23,7 @@ Pass on `Action.invoke(...)`:
 
 | Name | Required | Description |
 |---|---|---|
-| `shard_invocation_ids` | yes | JSON array of conversion invocation IDs, in the order they should be merged. Each ID names a per-invocation prefix in the `data_source` dataset, written by the conversion action as `<iv>/combined/`, `<iv>/manifest.json`, and `<iv>/contract.yaml`. Merge order is load-bearing: shards are stacked in input order and the merged manifest's `episode_to_event` indices are offset accordingly. Example: `'["iv_abc", "iv_def"]'`. |
+| `shard_invocation_ids` | yes | JSON array of conversion invocation IDs, in the order they should be merged. Each ID names a per-invocation prefix in the `data_source` dataset, written by the conversion action as `<iv>/combined/`, `<iv>/manifest.json`, and `<iv>/contract.yaml` when that dataset is the conversion's upload destination. A conversion without an upload destination fills a new dataset of its own instead, which this action cannot merge. Merge order is load-bearing: shards are stacked in input order and the merged manifest's `episode_to_event` indices are offset accordingly. Example: `'["iv_abc", "iv_def"]'`. |
 | `parent_collection_id` | yes | ID of the parent event collection that was partitioned into sub-collections before fan-out. Stamped onto the merged manifest as `collection_id`. |
 | `parent_collection_version` | no | Version of the parent collection at partition time. Recorded on the merged manifest as `collection_version`. |
 | `data_files_size_in_mb` | no | Passthrough to `aggregate_datasets`. Default: lerobot's default (100). |

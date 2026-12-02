@@ -1,11 +1,12 @@
 # Contract reference
 
 The `roboto-to-lerobot` action is driven by a **contract YAML** that lives in
-the invocation dataset. It tells the action which ROS topics to read, how to
-extract values from each message, how to align streams onto a common timeline,
-and what transforms to apply along the way. Each event or session in the input
-collection becomes one episode in the output LeRobot dataset; the contract is applied
-identically to every episode.
+the org's assets; the action's `contract` parameter is its path there, such
+as `lerobot-contracts/my_robot.yaml`. It tells the action which ROS topics to
+read, how to extract values from each message, how to align streams onto a
+common timeline, and what transforms to apply along the way. Each event or
+session in the input collection becomes one episode in the output LeRobot
+dataset; the contract is applied identically to every episode.
 
 ## Table of contents
 
@@ -62,7 +63,7 @@ actions:
 | `name`              | string  | `"contract"`  | Logical contract name. Recorded with each episode for traceability.                                                                                                  |
 | `version`           | int     | `1`           | Contract version. Bump when changing the schema in a way that breaks downstream consumers.                                                                           |
 | `fps`               | float   | `20.0`        | Target sampling frequency, in Hz. The reference timeline (one frame per `1/fps` seconds) is built at this rate, and every observation/action is aligned onto it.     |
-| `robot_type`        | string  | `null`        | Free-form label written into LeRobot dataset metadata.                                                                                                               |
+| `robot_type`        | string  | `null`        | Label written as `robot_type` in the LeRobot dataset's `meta/info.json` when Roboto does not know the robot's type. When every episode comes from a session with exactly one device, and all those devices have the same Roboto device type, that device type's name is written instead. Otherwise this value is written, or `unknown` when it is not set. |
 | `action_lead_steps` | int     | `0`           | Shift action sampling N frames into the future to compensate for control delay. `0` means action[t] is read at the same instant as observation[t].                   |
 | `observations`      | list    | `[]`          | Observation streams. Entries with an `image:` block are routed to the video pipeline; entries without become numeric observation features. See below.                |
 | `actions`           | list    | `[]`          | Action streams. Become numeric action features.                                                                                                                      |
