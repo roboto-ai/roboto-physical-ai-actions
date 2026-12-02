@@ -88,7 +88,12 @@ def _source_digest() -> str:
 
 
 def recipe_hash(
-    *, contract_path: Path, features: dict, streaming_encoding: bool, video_encoding: Mapping[str, Any],
+    *,
+    contract_path: Path,
+    features: dict,
+    robot_type: str,
+    streaming_encoding: bool,
+    video_encoding: Mapping[str, Any],
 ) -> str:
     """Hash the settings that every entry merged into one export must share.
 
@@ -102,6 +107,11 @@ def recipe_hash(
     returned. Because it includes the settings left at their defaults, a
     run that sets a video parameter to its default reuses the entries of a
     run that left it unset.
+
+    ``robot_type`` is the one the export writes, which can come from the
+    episodes' device type rather than the contract (see ``robot_type``).
+    Every entry records it in its ``meta/info.json``, and a merge needs
+    every entry to agree.
     """
     try:
         from lerobot.datasets.dataset_metadata import CODEBASE_VERSION
@@ -116,6 +126,7 @@ def recipe_hash(
         "video_encoding": dict(video_encoding),
         "streaming_encoding": streaming_encoding,
         "features": features,
+        "robot_type": robot_type,
     })
 
 

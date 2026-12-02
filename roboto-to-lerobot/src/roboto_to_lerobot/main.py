@@ -27,6 +27,7 @@ import pandas as pd
 import roboto
 from roboto.exceptions import (
     RobotoFeatureNotAvailableException,
+    RobotoNotFoundException,
     RobotoServiceException,
     RobotoServiceUnavailableException,
 )
@@ -60,7 +61,19 @@ from .event_worker import (
 from .lerobot import generate_frames, materialize_deferred
 from .logger import logger
 from .merge_v21 import merge_v21_entries
-from .output_publish import parse_tags, publish_tagged_output
+from .output_publish import (
+    EXPORT_COMPLETE,
+    LEROBOT_ROOT,
+    clear_output_dir,
+    create_output_dataset,
+    label_dataset,
+    parse_custom_fields,
+    parse_tags,
+    resolve_output_destination,
+    set_export_metadata,
+    upload_staged_output,
+)
+from .robot_type import resolve_robot_type
 from .stderr_filter import (
     disable_progress_bars,
     install_svt_stderr_filter,
@@ -329,47 +342,54 @@ def _open_episode_cache(context: roboto.InvocationContext) -> EpisodeCache | Non
     return None
 
 
-def _load_contract_from_context(
+def _load_contract_from_assets(
     context: roboto.InvocationContext,
-) -> tuple[Contract, str, str]:
-    """Load the contract YAML from the invocation dataset.
+) -> tuple[Contract, str, str, Path]:
+    """Download and load the contract YAML at the ``contract`` path in the org's assets.
 
-    Returns (contract, contract_relative_path, contract_sha256) so every
-    output file can be traced back to the exact contract bytes.
+    Returns (contract, assets path, sha256 of its bytes, local copy) so every
+    export can be traced back to the exact contract bytes.
+
+    Raises:
+        ValueError: ``contract`` is unset, no asset is at its path, or asset
+            storage is not enabled for the org.
     """
-    contract_param = context.get_optional_parameter("contract")
-    if contract_param is not None:
-        logger.info("Contract file specified: %s", contract_param)
-        contract_file = context.dataset.get_file_by_path(contract_param)
-    else:
-        yamls = context.dataset.list_files(include_patterns=["contract.yaml"])
-        found_yaml = next(yamls, None)
-        if found_yaml is None:
-            raise ValueError("No contract file found in dataset")
-        if next(yamls, None) is not None:
-            logger.warning(
-                "Multiple contract files found in dataset. Using %s",
-                found_yaml.relative_path,
-            )
-        contract_file = context.dataset.get_file_by_path(found_yaml.relative_path)
-
-    contract_path = context.input_dir / contract_file.relative_path
-    contract_file.download(contract_path)
-    contract = load_contract(contract_path)
-    contract_sha256 = hashlib.sha256(contract_path.read_bytes()).hexdigest()
+    asset_path = (context.get_optional_parameter("contract") or "").strip()
+    if not asset_path:
+        raise ValueError(
+            "The contract parameter is required: the path of the contract YAML in the org's assets, "
+            "for example 'lerobot-contracts/my_robot.yaml'."
+        )
+    local_path = context.input_dir / "contract" / Path(asset_path).name
+    try:
+        context.org.assets.get_file_by_path(asset_path).download(local_path, print_progress=False)
+    except RobotoNotFoundException as e:
+        raise ValueError(f"No contract at {asset_path!r} in the org's assets.") from e
+    except RobotoFeatureNotAvailableException as e:
+        raise ValueError(
+            f"Cannot read the contract {asset_path!r}: asset storage is not enabled for this org."
+        ) from e
+    contract = load_contract(local_path)
+    contract_sha256 = hashlib.sha256(local_path.read_bytes()).hexdigest()
     logger.info(
-        "Loaded contract: %s (version %d) from %s (sha256=%s)",
-        contract.name, contract.version, contract_file.relative_path, contract_sha256,
+        "Loaded contract: %s (version %d) from assets path %s (sha256=%s)",
+        contract.name, contract.version, asset_path, contract_sha256,
     )
-    return contract, contract_file.relative_path, contract_sha256
+    return contract, asset_path, contract_sha256, local_path
 
 
 def _stamp_output_files(
     context: roboto.InvocationContext,
     subfolder: Path,
-    stamp: dict[str, str],
+    stamp: dict[str, Any],
+    extra_by_path: dict[str, dict[str, Any]],
 ) -> None:
     """Annotate every file under ``subfolder`` with provenance metadata.
+
+    The file at each relative path (to the output directory) in
+    ``extra_by_path`` also gets the fields mapped to it. The runtime applies
+    the stamps after its upload, to the files at the same paths in the
+    upload destination, including files the action has uploaded itself.
 
     Only wired up by the hosted Roboto runtime; ``invoke-local`` does not
     create the file-metadata changeset file. We silently skip in that case
@@ -386,8 +406,8 @@ def _stamp_output_files(
     for path in subfolder.rglob("*"):
         if not path.is_file():
             continue
-        relative_path = str(path.relative_to(context.output_dir))
-        changeset_manager.put_fields(relative_path, stamp)
+        relative_path = path.relative_to(context.output_dir).as_posix()
+        changeset_manager.put_fields(relative_path, {**stamp, **extra_by_path.get(relative_path, {})})
 
 
 class _DrainAccum:
@@ -1876,7 +1896,9 @@ def main(context: roboto.InvocationContext) -> None:
 
     Loads the events or sessions of the input Roboto Collection, then
     writes one combined LeRobot dataset where each episode corresponds to
-    one event or one session.
+    one event or one session. The contract comes from the org's assets, and
+    the export goes to the invocation's upload destination or to a new
+    dataset (see ``output_publish``); the invocation's dataset is not used.
     """
     # Install before any LeRobotWriter.create (i.e. before the libsvtav1
     # encoder starts) so SVT-AV1's fd-2 banner output is filtered out at
@@ -1906,7 +1928,9 @@ def main(context: roboto.InvocationContext) -> None:
     video_encoding = LeRobotWriter.resolve_video_encoding(_parse_video_overrides(context))
     logger.info("Video encoder settings: %s", video_encoding or "fixed by lerobot")
     subtask_events = parse_event_patterns(context.get_optional_parameter("subtask_events"))
-    contract, contract_rel_path, contract_sha256 = _load_contract_from_context(context)
+    output_tags = parse_tags(context.get_optional_parameter("output_tags"))
+    output_custom_fields = parse_custom_fields(context.get_optional_parameter("output_custom_fields"))
+    contract, contract_asset_path, contract_sha256, contract_local_path = _load_contract_from_assets(context)
     episode_cache = _open_episode_cache(context)
 
     fps = int(contract.fps)
@@ -1917,11 +1941,17 @@ def main(context: roboto.InvocationContext) -> None:
     collection = roboto.Collection.from_id(collection_id)
     collection_version = collection.record.version
     collection_resource_type = collection.record.resource_type.value
+    destination = resolve_output_destination(
+        context,
+        new_dataset_name=context.get_optional_parameter("new_dataset_name"),
+        collection_name=collection.record.name or collection_id,
+    )
     # Every event, or every session, of the collection becomes one episode;
     # see ``episode_sources`` for how each kind is windowed and which files
     # its topics are read from. ``prepared`` is keyed by each source's
     # ``scope_key`` (dataset id for events, session id for sessions).
     sources, prepared = resolve_episode_sources(collection, contract)
+    robot_type = resolve_robot_type(sources, contract.robot_type, context.org_id)
     dedup_by_dataset: dict[str, list[dict]] = {
         key: scope.dedup_groups for key, scope in prepared.items() if scope.dedup_groups
     }
@@ -1931,11 +1961,12 @@ def main(context: roboto.InvocationContext) -> None:
     first_event = sources[0]
     first_ds_id = first_event.scope_key
 
-    # Write under output_dir/<invocation_id>/ so the runtime's auto-upload
-    # lands it at <invocation_dataset>/<invocation_id>/..., keeping repeat
-    # invocations on the same dataset from clobbering each other.
+    # Stage the export under output_dir/<invocation_id>/. An existing
+    # dataset gets it at the same path, which keeps repeat invocations on
+    # one dataset from clobbering each other; a new dataset gets the LeRobot
+    # dataset at its top (see ``OutputDestination.dataset_path``).
     subfolder = context.output_dir / context.invocation_id
-    dataset_root = subfolder / "combined"
+    dataset_root = subfolder / LEROBOT_ROOT
     dataset_root.parent.mkdir(parents=True, exist_ok=True)
 
     first_resolved = prepared[first_ds_id].contract
@@ -2037,8 +2068,9 @@ def main(context: roboto.InvocationContext) -> None:
 
     accumulator = _DrainAccum()
     recipe = recipe_hash(
-        contract_path=context.input_dir / contract_rel_path,
+        contract_path=contract_local_path,
         features=features,
+        robot_type=robot_type.name,
         streaming_encoding=_STREAMING_ENCODING,
         video_encoding=video_encoding,
     )
@@ -2062,7 +2094,7 @@ def main(context: roboto.InvocationContext) -> None:
             accumulator=accumulator,
             fps=fps,
             features=features,
-            robot_type=contract.robot_type or "unknown",
+            robot_type=robot_type.name,
             encoder_threads=encoder_threads,
             video_encoding=video_encoding,
             pool_size=pool_size,
@@ -2079,7 +2111,7 @@ def main(context: roboto.InvocationContext) -> None:
             fps=fps,
             features=features,
             root=dataset_root,
-            robot_type=contract.robot_type or "unknown",
+            robot_type=robot_type.name,
             image_writer_threads=_IMAGE_WRITER_THREADS,
             batch_encoding_size=_BATCH_ENCODING_SIZE,
             streaming_encoding=_STREAMING_ENCODING,
@@ -2232,7 +2264,7 @@ def main(context: roboto.InvocationContext) -> None:
             shard_workdir=shard_workdir,
             fps=fps,
             features=features,
-            robot_type=contract.robot_type or "unknown",
+            robot_type=robot_type.name,
             encoder_threads=encoder_threads,
             video_encoding=video_encoding,
             pool_size=pool_size,
@@ -2297,9 +2329,11 @@ def main(context: roboto.InvocationContext) -> None:
     )
 
     # Archive the contract bytes so the run survives later edits to the source.
+    records_dir = destination.records_dir(subfolder)
+    records_dir.mkdir(parents=True, exist_ok=True)
     archived_contract_filename = "contract.yaml"
-    archived_contract_path = subfolder / archived_contract_filename
-    shutil.copyfile(context.input_dir / contract_rel_path, archived_contract_path)
+    archived_contract_path = records_dir / archived_contract_filename
+    shutil.copyfile(contract_local_path, archived_contract_path)
     logger.info("Contract archived: %s", archived_contract_path)
 
     lerobot_version = _pkg_version("lerobot")
@@ -2313,6 +2347,8 @@ def main(context: roboto.InvocationContext) -> None:
             "contract": {"name": contract.name, "version": contract.version, "sha256": contract_sha256},
             "lerobot_version": lerobot_version,
             "recipe_hash": recipe,
+            "robot_type": robot_type.name,
+            "robot_type_source": robot_type.source,
         },
         episodes=episode_to_event,
     )
@@ -2320,8 +2356,10 @@ def main(context: roboto.InvocationContext) -> None:
     if output_format != "lerobot":
         _write_lance(dataset_root, subfolder / "lance", keep_lerobot=output_format == "both")
 
-    # Flatten per-dataset dedup reports; each entry carries enough context
-    # (dataset_id + per-file file_ids/paths) to find the source upload.
+    # Flatten the dedup reports of every source dataset (or session). Each
+    # entry names its source dataset, or its session and that session's
+    # datasets, and the kept and dropped files by id and path, enough to
+    # find the upload a duplicate came from.
     dedup_records: list[dict] = []
     dropped_file_ids: set[str] = set()
     for ds_id, groups in dedup_by_dataset.items():
@@ -2349,7 +2387,7 @@ def main(context: roboto.InvocationContext) -> None:
         "contract": {
             "name": contract.name,
             "version": contract.version,
-            "path": contract_rel_path,
+            "path": contract_asset_path,
             "sha256": contract_sha256,
             "archived_filename": archived_contract_filename,
         },
@@ -2362,6 +2400,8 @@ def main(context: roboto.InvocationContext) -> None:
         "subtasks": subtasks_summary,
         "total_episodes": total_episodes,
         "total_frames": total_frames,
+        "robot_type": robot_type.name,
+        "robot_type_source": robot_type.source,
         "dedup": dedup_records,
         "dedup_summary": dedup_summary,
         "skipped_events": skipped_events_records,
@@ -2372,76 +2412,71 @@ def main(context: roboto.InvocationContext) -> None:
         "output_format": output_format,
         "generated_at": datetime.now(UTC).isoformat(),
     }
-    (subfolder / "manifest.json").write_text(json.dumps(manifest, indent=2))
-    logger.info("Manifest written: %s", subfolder / "manifest.json")
+    (records_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    logger.info("Manifest written: %s", records_dir / "manifest.json")
 
-    # Stamp every uploaded file with contract provenance so you can query
-    # `metadata.contract_name == '<name>'` against the dataset later.
-    per_file_stamp = {
-        "invocation_id": context.invocation_id,
+    provenance = {
         "contract_name": contract.name,
         "contract_version": contract.version,
         "contract_sha256": contract_sha256,
-        "contract_path": contract_rel_path,
+        "contract_path": contract_asset_path,
         "collection_id": collection_id,
         "collection_version": collection_version,
         "collection_resource_type": collection_resource_type,
         "lerobot_version": lerobot_version,
     }
-    _stamp_output_files(context, subfolder, per_file_stamp)
-
-    # The runtime auto-uploads ``output_dir`` to the invocation's upload
-    # destination, which is NOT necessarily ``context.dataset_id`` (that is the
-    # *input* dataset the action operates on — often a contract-only dataset,
-    # with the actual source data supplied as a collection). When the invocation
-    # is created with an explicit ``upload_destination``, outputs land there
-    # instead. Resolve the real destination; fall back to the input dataset (the
-    # runtime's default when no destination is set).
-    output_dataset = context.dataset
-    output_dataset_id = context.dataset_id
-    try:
-        upload_dest = context.invocation.upload_destination
-        if (
-            upload_dest is not None
-            and upload_dest.is_dataset
-            and upload_dest.destination_id != context.dataset_id
-        ):
-            output_dataset = roboto.Dataset.from_id(
-                upload_dest.destination_id, roboto_client=context.roboto_client
-            )
-            output_dataset_id = upload_dest.destination_id
-    except Exception as e:  # local runs / no invocation record
-        logger.debug("Could not resolve upload destination: %s", e)
-
-    # Dataset-level index of invocations, stamped on the dataset the converted
-    # output actually lands in (co-located with the per-file provenance stamps),
-    # not the contract-only input dataset. Queryable by id:
-    #   metadata.invocations.<id>.contract_name = '<name>'
-    # Discovery of datasets with any conversion:
-    #   metadata.invocations IS NOT NULL  (or: the key exists)
-    output_dataset.update(
-        metadata_changeset=MetadataChangeset.Builder()
-        .put_field(f"invocations.{context.invocation_id}", {
-            "contract_name": contract.name,
-            "contract_version": contract.version,
-            "contract_sha256": contract_sha256,
-            "contract_path": contract_rel_path,
-            "source_dataset_id": context.dataset_id,
-            "collection_id": collection_id,
-            "collection_version": collection_version,
-            "collection_resource_type": collection_resource_type,
-            "total_episodes": total_episodes,
-            "total_frames": total_frames,
-            "lerobot_version": lerobot_version,
-            "had_dedup": bool(dedup_records),
-            "dedup_groups": len(dedup_records),
-        })
-        .build()
-    )
-
-    output_tags = parse_tags(context.get_optional_parameter("output_tags"))
-    if output_tags and not context.is_dry_run:
-        publish_tagged_output(output_dataset, context.output_dir, subfolder, output_tags)
+    # What the output dataset's metadata records about the export: under
+    # ``invocations.<invocation id>`` in an existing dataset, and with the
+    # invocation id and a status under ``lerobot.export`` in a new one.
+    export_facts = {
+        **provenance,
+        "total_episodes": total_episodes,
+        "total_frames": total_frames,
+        "robot_type": robot_type.name,
+        "had_dedup": bool(dedup_records),
+        "dedup_groups": len(dedup_records),
+    }
+    output_dataset = destination.dataset
+    if context.is_dry_run:
+        unchanged = (
+            f"dataset {output_dataset.dataset_id} left unchanged" if output_dataset is not None
+            else f"dataset {destination.new_dataset_name!r} not created"
+        )
+        location = f"{subfolder} (dry run: {unchanged})"
+    elif output_dataset is not None:
+        # Stamp every file with the provenance, so you can query
+        # `metadata.contract_name == '<name>'` against the dataset later,
+        # and the LeRobot dataset's meta/info.json with its repo id.
+        info_path = f"{context.invocation_id}/{LEROBOT_ROOT}/meta/info.json"
+        repo_id = f"{output_dataset.dataset_id}/{context.invocation_id}"
+        _stamp_output_files(
+            context,
+            subfolder,
+            {"invocation_id": context.invocation_id, **provenance},
+            {info_path: {"lerobot": {"repo_id": repo_id}}},
+        )
+        # Dataset-level index of the invocations that exported into this
+        # dataset. Queryable by id:
+        #   metadata.invocations.<id>.contract_name = '<name>'
+        output_dataset.update(
+            metadata_changeset=MetadataChangeset.Builder()
+            .put_field(f"invocations.{context.invocation_id}", export_facts)
+            .build()
+        )
+        # Unlabelled, the runtime uploads the export after the action exits.
+        if output_tags or output_custom_fields:
+            upload_staged_output(output_dataset, subfolder, destination)
+            label_dataset(output_dataset, output_tags, output_custom_fields)
+        location = f"{context.invocation_id}/ inside dataset {output_dataset.dataset_id}"
+    else:
+        # Created only now, so a failed conversion leaves no dataset behind.
+        export_metadata = {"invocation_id": context.invocation_id, **export_facts}
+        output_dataset = create_output_dataset(context, destination.new_dataset_name, export_metadata)
+        upload_staged_output(output_dataset, subfolder, destination)
+        clear_output_dir(context.output_dir)
+        label_dataset(output_dataset, output_tags, output_custom_fields)
+        set_export_metadata(output_dataset, export_metadata, EXPORT_COMPLETE)
+        location = f"the top of new dataset {output_dataset.dataset_id}"
 
     if dedup_records:
         logger.warning(
@@ -2460,8 +2495,6 @@ def main(context: roboto.InvocationContext) -> None:
         )
 
     logger.info(
-        "Done. %d episodes, %d frames across %d datasets. "
-        "Output at %s/ inside dataset %s.",
-        total_episodes, total_frames, len(source_dataset_ids),
-        context.invocation_id, output_dataset_id,
+        "Done. %d episodes, %d frames from %d source dataset(s). Output at %s.",
+        total_episodes, total_frames, len(source_dataset_ids), location,
     )

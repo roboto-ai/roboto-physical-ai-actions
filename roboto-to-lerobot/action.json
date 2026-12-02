@@ -1,6 +1,6 @@
 {
     "name": "roboto-to-lerobot",
-    "description": "Converts Roboto ingested data referenced by a Roboto Collection of events or of sessions into a LeRobot dataset, one output episode per event or per session in the collection. Which topics become which state, action, and video features is driven entirely by a contract YAML read from the invocation dataset (defaults to 'contract.yaml' at the dataset root) — see https://docs.roboto.ai/reference/roboto-to-lerobot-contract.html for the contract schema and https://docs.roboto.ai/user-guides/convert-to-lerobot.html for the authoring guide. Deployed as two variants with an identical interface: roboto-to-lerobot-v2_1 writes LeRobot 2.1 datasets (lerobot 0.3.3) and roboto-to-lerobot-v3_0 writes LeRobot 3.0 datasets (lerobot 0.7.0); only v3_0 supports sharded (parallel) writing, except with the episode cache, which converts episodes in parallel on both.",
+    "description": "Converts Roboto ingested data referenced by a Roboto Collection of events or of sessions into a LeRobot dataset, one output episode per event or per session in the collection. Needs no input dataset: the export goes to the invocation's upload destination, under <invocation id>/, or else fills a new dataset. Which topics become which state, action, and video features is driven entirely by a contract YAML read from the org's assets (the contract parameter) — see https://docs.roboto.ai/reference/roboto-to-lerobot-contract.html for the contract schema and https://docs.roboto.ai/user-guides/convert-to-lerobot.html for the authoring guide. Deployed as two variants with an identical interface: roboto-to-lerobot-v2_1 writes LeRobot 2.1 datasets (lerobot 0.3.3) and roboto-to-lerobot-v3_0 writes LeRobot 3.0 datasets (lerobot 0.7.0); only v3_0 supports sharded (parallel) writing, except with the episode cache, which converts episodes in parallel on both.",
     "compute_requirements": {
         "vCPU": 16384,
         "memory": 65536,
@@ -13,8 +13,18 @@
             "required": true
         },
         {
+            "name": "new_dataset_name",
+            "description": "Name of the new dataset the export fills when the invocation has no upload destination (an upload destination that is not a dataset counts as none), at most 120 characters. Unset, the new dataset is named 'LeRobot export of <collection name>'; set but blank, the run fails before converting. The new dataset's metadata records the export under lerobot.export, with a status of 'uploading' until every file is uploaded and the labels applied, then 'complete'. Every export creates its own dataset, even when another has the same name. The run fails before converting if this is set together with an upload destination.",
+            "required": false
+        },
+        {
             "name": "output_tags",
-            "description": "Comma-separated tags to add to the output dataset once the converted files are uploaded, for example to start a trigger on dataset.tag_added. Requires the invocation's output dataset to be set. Unset, the runtime uploads the output after the action exits and nothing is tagged.",
+            "description": "Comma-separated tags to add to the output dataset once the converted files are uploaded, for example to start a trigger on dataset.tag_added. A tag the dataset already has is removed and added again so its trigger fires.",
+            "required": false
+        },
+        {
+            "name": "output_custom_fields",
+            "description": "Comma-separated name=value pairs to set as custom fields of the output dataset once the converted files are uploaded, for example 'robot=arm_v2,site=lab_a'. Each entry splits at its first '=', and whitespace around names and values is dropped, so a value may contain '=' but not a comma. Values are sent as text, so they suit String, Enum and Timestamp fields. A field the org has not defined for datasets, or a value it rejects, is logged as a warning, which the invocation's default log level (error) hides, and the export still succeeds.",
             "required": false
         },
         {
@@ -24,8 +34,8 @@
         },
         {
             "name": "contract",
-            "description": "Path, inside the invocation dataset, to the contract YAML that defines which Roboto topics to read and how they map to LeRobot state, action, and video features — see https://docs.roboto.ai/reference/roboto-to-lerobot-contract.html for the contract schema. Defaults to 'contract.yaml' at the dataset root; the run fails if no contract.yaml is found there and this parameter is not set, or if a specified path does not exist in the dataset.",
-            "required": false
+            "description": "Path, in the org's assets, of the contract YAML that defines which Roboto topics to read and how they map to LeRobot state, action, and video features, for example 'lerobot-contracts/my_robot.yaml' — see https://docs.roboto.ai/reference/roboto-to-lerobot-contract.html for the contract schema. The run fails before converting if no file is at that path, or if asset storage is not enabled for the org. Every export archives the contract's bytes and records its path and sha256.",
+            "required": true
         },
         {
             "name": "pool_size",
@@ -65,7 +75,7 @@
         },
         {
             "name": "output_format",
-            "description": "What the export writes into the invocation's folder: 'lerobot' (default) writes the LeRobot dataset to combined/; 'lance' writes its Lance layout to lance/ instead; 'both' writes both. After the LeRobot dataset is built, the converter from the lerobot-lancedb package (which LeRobot's lancedb-convert extra installs) writes the Lance layout, with the same videos, metadata and lineage; it converts the whole dataset on every run, even when the episode cache supplied every episode. The Lance layout is read-only and needs LeRobot >= 0.7.0 to read; training can read it in place from object storage with random access instead of downloading the dataset first, though not from Roboto itself, whose read-only dataset credentials do not allow the listing the Lance reader needs: download lance/ or copy it to a bucket you control. LeRobot's tools cannot edit it, merge it or push it to the Hugging Face Hub; keep the LeRobot dataset ('both') for those. Only roboto-to-lerobot-v3_0 supports 'lance' and 'both'; roboto-to-lerobot-v2_1 fails the run before converting.",
+            "description": "What the export writes: 'lerobot' (default) writes the LeRobot dataset (to the top of a new dataset, or to <invocation id>/combined/ in the upload destination); 'lance' writes its Lance layout to lance/ (or <invocation id>/lance/) instead; 'both' writes both. After the LeRobot dataset is built, the converter from the lerobot-lancedb package (which LeRobot's lancedb-convert extra installs) writes the Lance layout, with the same videos, metadata and lineage; it converts the whole dataset on every run, even when the episode cache supplied every episode. The Lance layout is read-only and needs LeRobot >= 0.7.0 to read; training can read it in place from object storage with random access instead of downloading the dataset first, though not from Roboto itself, whose read-only dataset credentials do not allow the listing the Lance reader needs: download lance/ or copy it to a bucket you control. LeRobot's tools cannot edit it, merge it or push it to the Hugging Face Hub; keep the LeRobot dataset ('both') for those. Only roboto-to-lerobot-v3_0 supports 'lance' and 'both'; roboto-to-lerobot-v2_1 fails the run before converting.",
             "required": false,
             "default": "lerobot"
         }

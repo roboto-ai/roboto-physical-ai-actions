@@ -1,6 +1,6 @@
 # Run demo with
-# (substitute your own dataset, org and collection ids)
-# roboto actions invoke-local --dataset=ds_xxxxxxxxxxxx --log-level=INFO --parameter contract='contract_demo_reassemble.yaml' --parameter collection_id="cl_xxxxxxxxxxxx"
+# (upload this file to your org's assets first, and substitute your own collection id)
+# roboto actions invoke-local --log-level=INFO --parameter contract='lerobot-contracts/contract_demo_reassemble.yaml' --parameter collection_id="cl_xxxxxxxxxxxx" --dry-run
 
 name: reassemble
 version: 1

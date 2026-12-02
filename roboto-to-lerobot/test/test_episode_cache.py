@@ -163,7 +163,10 @@ class _DirFiles:
         source = self.root / relative_path
         if not source.is_file():
             raise RobotoNotFoundException(f"no file at {relative_path}")
-        return SimpleNamespace(source=source)
+        return SimpleNamespace(
+            source=source,
+            download=lambda dest, print_progress=True: _copy_refs([({"source": str(source)}, dest)]),
+        )
 
     def upload_files(self, files, file_destination_paths, print_progress=True):
         for path in files:
@@ -253,8 +256,8 @@ class _Harness:
         matched, matched_events = self._matched(events, fps_to_time_step_ns(contract.fps))
         out = self.tmp_path / f"run-{self._runs}"
         recipe = recipe_hash(
-            contract_path=self.contract_path, features=features, streaming_encoding=_STREAMING_ENCODING,
-            video_encoding=video_encoding,
+            contract_path=self.contract_path, features=features, robot_type=contract.robot_type,
+            streaming_encoding=_STREAMING_ENCODING, video_encoding=video_encoding,
         )
         accumulator = _DrainAccum()
         main_mod._convert_with_episode_cache(

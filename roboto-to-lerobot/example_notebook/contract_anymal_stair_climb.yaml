@@ -10,10 +10,10 @@
 #   - series_elastic_actuator_msgs/SeActuatorReadings (commanded.position → action)
 # The front HDR camera and the IMU use the stock CompressedImage / Imu decoders.
 #
-# Invoke (local dry-run) with, e.g.:
-#   roboto actions invoke-local --dataset=<INVOCATION_DATASET_ID> \
+# Upload this file to your org's assets, then invoke (local dry-run) with, e.g.:
+#   roboto actions invoke-local \
 #     --log-level=INFO --parameter collection_id="<COLLECTION_ID>" \
-#     --parameter contract="contract_anymal_stair_climb.yaml" --dry-run
+#     --parameter contract="lerobot-contracts/contract_anymal_stair_climb.yaml" --dry-run
 
 name: anymal_stair_climb
 version: 1

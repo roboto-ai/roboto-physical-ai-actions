@@ -41,10 +41,12 @@ is a readability nicety, not a correctness gate.
 ## The four-step flow
 
 ```bash
-# 1. Convert (Roboto action; produces dataset + contract.yaml + manifest.json)
-roboto actions invoke roboto-to-lerobot \
-    --dataset $SOURCE_DATASET --collection $COLLECTION \
-    --parameter contract=contract.yaml
+# 1. Convert (Roboto action; fills a new dataset with the LeRobot dataset,
+#    plus roboto/contract.yaml and roboto/manifest.json). The contract is
+#    read from the org's assets.
+roboto actions invoke roboto-to-lerobot-v3_0 \
+    --parameter collection_id=$COLLECTION \
+    --parameter contract=lerobot-contracts/contract.yaml
 
 # 2. Train (your policy on the converted LeRobot dataset)
 python train.py --dataset-root ./lerobot_out
