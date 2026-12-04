@@ -35,6 +35,7 @@ import roboto
 import yaml
 
 from . import decoders  # noqa: F401
+from .camera_windows import fetch_in_windows, payload_nbytes
 from .converters import DECODERS, POSITIONAL_TYPES, check_positional_width, decode_value
 from .extract import (
     _add_timestamp_column,
@@ -42,12 +43,13 @@ from .extract import (
     keep_monotonic_timestamps,
     select_message_field,
 )
+from .spool import SpoolWriter
 from .video import (
     COMPRESSED_VIDEO_MESSAGE_PATHS,
     COMPRESSED_VIDEO_SCHEMAS,
-    decode_video_stream_rows,
     is_compressed_video_schema,
     is_compressed_video_topic,
+    probe_video_stream_rows,
 )
 
 # Maximum threads per ``DataCollection`` for in-event topic fetches. Each
@@ -92,32 +94,17 @@ def _empty_video_df() -> pd.DataFrame:
 
 
 def _empty_video_stream_df() -> pd.DataFrame:
-    """Empty compressed-video DataFrame: one already-decoded ``frame`` per row.
+    """Empty compressed-video DataFrame: one ``frame`` reference per row.
 
-    Compressed-video streams are decoded a whole range at a time (see
-    :py:mod:`roboto_to_lerobot.video`), so their loaded shape carries decoded
-    HWC uint8 RGB arrays rather than the encoded ``format``/``data`` pair the
-    per-message image paths carry.
+    Compressed-video streams are probed a whole range at a time (see
+    :py:mod:`roboto_to_lerobot.video`), so their loaded shape carries a
+    ``VideoFrameRef`` per frame rather than the encoded ``format``/``data``
+    pair the per-message image paths carry.
     """
     return pd.DataFrame({
         "timestamp": pd.Series([], dtype="int64"),
         "frame":     pd.Series([], dtype="object"),
     })
-
-
-def image_resize(spec: ObservationSpec) -> tuple[int, int] | None:
-    """The ``(height, width)`` an image/video spec's frames must be resized to, if any.
-
-    Returns the contract's values verbatim, deliberately: the compressed-video
-    path resizes at decode time to bound memory, and ``lerobot.generate_frames``
-    resizes again just before ``add_frame`` reading ``image["resize"]`` directly.
-    The second call is a no-op only because both see the same target shape, so
-    this must not normalise what the other side does not.
-    """
-    if spec.image and "resize" in spec.image:
-        height, width = spec.image["resize"]
-        return height, width
-    return None
 
 
 def image_field(spec: ObservationSpec) -> str | None:
@@ -190,7 +177,7 @@ def video_spec_kind(video: ObservationSpec, topic_list: list[Any]) -> str:
     - ``video_file`` — file-backed video (``video``/``avi_video``/``mp4_video``);
       ``topic.get_data()`` yields one still frame per message.
     - ``video_stream`` — compressed video (``foxglove_msgs/msg/CompressedVideo``
-      and friends); a whole range is GOP-decoded at fetch time.
+      and friends); a whole range is probed at fetch time and decoded at write time.
     - ``video_msgs`` — per-message stills (``CompressedImage``, ``Image``).
 
     For an image nested in a custom message, the camera message's type
@@ -988,17 +975,17 @@ class _TopicWorkItem(NamedTuple):
 
     ``spec_kind`` selects which fetch shape applies (see :data:`_FETCH_SHAPE`):
     ``"video_file"`` calls ``topic.get_data()`` and yields per-frame rows,
-    ``"video_stream"`` GOP-decodes a compressed-video range into decoded-frame
+    ``"video_stream"`` probes a compressed-video range into frame-reference
     rows, and everything else calls ``topic.get_data_as_df`` and returns the
-    (timestamp-normalised) DataFrame. ``submission_idx`` is a monotonic counter
+    (timestamp-normalised) DataFrame, or for still images nested in one topic
+    a DataFrame per ``image.field``. ``submission_idx`` is a monotonic counter
     assigned in source-order so the fan-out step can reassemble results in
     deterministic source-order — that order is the stable-sort tie-break that
     keeps the post-fetch ``pd.concat`` bit-stable across runs.
 
-    ``resize`` is only set for ``video_stream`` items, whose decode step resizes
-    frames as it produces them. ``field`` is the spec's ``image.field``, the
-    message path of a camera message nested in each message; the spec receives
-    that camera message's fields as if they were top-level.
+    ``field`` is the spec's ``image.field``, the message path of a camera
+    message nested in each message; the spec receives that camera message's
+    fields as if they were top-level.
     """
     spec_kind: Literal["observation", "video_msgs", "video_file", "video_stream", "action", "task"]
     spec_key: str
@@ -1008,7 +995,6 @@ class _TopicWorkItem(NamedTuple):
     end_ns: int
     message_paths_include: list[str] | None
     submission_idx: int
-    resize: tuple[int, int] | None = None
     field: str | None = None
 
 
@@ -1018,6 +1004,9 @@ class _TopicWorkItem(NamedTuple):
 _FETCH_SHAPE: dict[str, str] = {
     "video_file": "image_rows",
     "video_stream": "frame_rows",
+    # With a spool, a ``video_msgs`` fetch puts spool references in its
+    # ``data`` column, which an observation on the same topic must not receive.
+    "video_msgs": "image_dataframe",
 }
 
 
@@ -1038,43 +1027,86 @@ def _topic_intersects_window(
     return True
 
 
-def _fetch_one(item: _TopicWorkItem) -> Any:
+def _fetch_one(item: _TopicWorkItem, spool: SpoolWriter | None = None, fields: tuple[str, ...] = ()) -> Any:
     """Execute one work item against the roboto SDK.
 
     For ``video_file`` specs the SDK returns ``(timestamp, content_dict)``
     tuples; we eagerly materialise them into ``{timestamp, format, data}``
     row dicts so the result is safe to share across threads and across the
-    later fan-out step. ``video_stream`` specs GOP-decode the range into
-    ``{timestamp, frame}`` row dicts — compressed video has no per-message
-    decode, so the decode has to happen where a whole range is in hand. For
-    every other ``spec_kind`` the result is the DataFrame from
-    ``get_data_as_df``, normalised to int64 ns timestamps.
+    later fan-out step. ``video_stream`` specs probe the range into
+    ``{timestamp, frame}`` row dicts whose ``frame`` is a ``VideoFrameRef``;
+    compressed video cannot be decoded one message at a time, so the probe
+    runs here, where the whole range is read. For every other
+    ``spec_kind`` the result is the DataFrame from ``get_data_as_df``,
+    normalised to int64 ns timestamps.
+
+    The three camera kinds read their range in windows (see
+    :py:mod:`roboto_to_lerobot.camera_windows`) and return what one call over
+    the range returns. With ``spool``, each window's payloads are written to
+    the spool file before the next window is requested: in a ``video_file``
+    or ``video_msgs`` result, each ``data`` value that ``SpoolWriter.put``
+    accepts is replaced by its ``SpoolRef``, and a ``video_stream`` session
+    keeps references to its packets. A camera fetch then holds one window's
+    payloads at a time. Other topics are read in one call.
+
+    ``fields`` are the ``image.field`` s of the still images nested in the
+    topic that share a ``video_msgs`` fetch. Their result is a dict holding,
+    for each field, :func:`select_message_field` of the DataFrame. Each
+    window is split by field before it is spooled, so each nested camera's
+    ``data`` is spooled the way a top-level camera's is.
     """
-    from .logger import logger
-
-    start_time = pd.Timestamp(item.start_ns, unit="ns")
-    end_time = pd.Timestamp(item.end_ns, unit="ns")
-
     if item.spec_kind == "video_stream":
-        return decode_video_stream_rows(
+        return probe_video_stream_rows(
             item.topic,
             item.start_ns,
             item.end_ns,
             topic_name=item.topic_name,
-            resize=item.resize,
             field=item.field,
+            spool=spool,
         )
-
     if item.spec_kind == "video_file":
-        camera_data = item.topic.get_data(start_time=start_time, end_time=end_time)
+        return [row for rows in _fetch_in_windows(item, _image_rows_fetch(item, spool)) for row in rows]
+    if item.spec_kind == "video_msgs":
+        windows = list(_fetch_in_windows(item, _image_df_fetch(item, spool, fields)))
+        if fields:
+            return {field: _concat_windows([window[field] for window in windows]) for field in fields}
+        return _add_timestamp_column(_concat_windows(windows))
+    return _add_timestamp_column(_get_data_as_df(item, item.start_ns, item.end_ns))
+
+
+def _fetch_in_windows(item: _TopicWorkItem, fetch: Callable[[int, int], tuple[Any, int, int | None]]) -> Iterator[Any]:
+    """Run ``fetch`` over ``item``'s range in windows placed by its topic's recorded span."""
+    return fetch_in_windows(
+        fetch,
+        item.start_ns,
+        item.end_ns,
+        data_start_ns=getattr(item.topic, "start_time", None),
+        data_end_ns=getattr(item.topic, "end_time", None),
+    )
+
+
+def _get_data_as_df(item: _TopicWorkItem, start_ns: int, end_ns: int) -> pd.DataFrame:
+    """``item``'s topic's ``get_data_as_df`` for ``[start_ns, end_ns)``, with its message paths if it has any."""
+    window = {"start_time": pd.Timestamp(start_ns, unit="ns"), "end_time": pd.Timestamp(end_ns, unit="ns")}
+    if item.message_paths_include:
+        return item.topic.get_data_as_df(**window, message_paths_include=item.message_paths_include)
+    return item.topic.get_data_as_df(**window)
+
+
+def _image_rows_fetch(
+    item: _TopicWorkItem, spool: SpoolWriter | None,
+) -> Callable[[int, int], tuple[list[dict], int, int | None]]:
+    """A window fetch for a ``video_file`` item: ``{timestamp, format, data}`` rows from ``topic.get_data``."""
+    from .logger import logger
+
+    def fetch(start_ns: int, end_ns: int) -> tuple[list[dict], int, int | None]:
+        camera_data = item.topic.get_data(
+            start_time=pd.Timestamp(start_ns, unit="ns"), end_time=pd.Timestamp(end_ns, unit="ns"),
+        )
         rows: list[dict] = []
+        payload_bytes = 0
         for timestamp, content_dict in camera_data:
-            if hasattr(timestamp, "value"):
-                ts_ns = timestamp.value
-            elif isinstance(timestamp, pd.Timestamp):
-                ts_ns = timestamp.value
-            else:
-                ts_ns = int(pd.Timestamp(timestamp).value)
+            ts_ns = timestamp.value if hasattr(timestamp, "value") else int(pd.Timestamp(timestamp).value)
 
             image_data = content_dict.get("image")
             if image_data is None:
@@ -1084,48 +1116,127 @@ def _fetch_one(item: _TopicWorkItem) -> Any:
                 )
                 continue
 
+            payload_bytes += payload_nbytes(image_data)
             rows.append({
                 "timestamp": ts_ns,
                 "format": "jpeg",
-                "data": image_data,
+                "data": image_data if spool is None else spool.put(image_data),
             })
-        return rows
+        return rows, payload_bytes, rows[0]["timestamp"] if rows else None
 
-    if item.message_paths_include:
-        df = item.topic.get_data_as_df(
-            start_time=start_time,
-            end_time=end_time,
-            message_paths_include=item.message_paths_include,
-        )
-    else:
-        df = item.topic.get_data_as_df(
-            start_time=start_time,
-            end_time=end_time,
-        )
-    return _add_timestamp_column(df)
+    return fetch
+
+
+def _image_df_fetch(
+    item: _TopicWorkItem, spool: SpoolWriter | None, fields: tuple[str, ...] = (),
+) -> Callable[[int, int], tuple[Any, int, int | None]]:
+    """A window fetch for a ``video_msgs`` item: the SDK's DataFrame, its ``data`` spooled if ``spool`` is given.
+
+    With ``fields``, the window is split into each field's camera
+    (:func:`select_message_field`) before anything is spooled, and the fetch
+    returns those DataFrames keyed by field.
+    """
+
+    def fetch(start_ns: int, end_ns: int) -> tuple[Any, int, int | None]:
+        df = _get_data_as_df(item, start_ns, end_ns)
+        if fields:
+            df = _add_timestamp_column(df)
+            cameras: dict[str, pd.DataFrame] = {}
+            payload_bytes = 0
+            for field in fields:
+                cameras[field], nbytes = _spool_camera_data(select_message_field(df, field, item.topic_name), spool)
+                payload_bytes += nbytes
+            return cameras, payload_bytes, int(df["timestamp"].iloc[0]) if len(df) else None
+        if len(df) == 0 or "data" not in df.columns:
+            return df, 0, None
+        df, payload_bytes = _spool_camera_data(df, spool)
+        first_ns = int(_add_timestamp_column(df.iloc[:1])["timestamp"].iloc[0])
+        return df, payload_bytes, first_ns
+
+    return fetch
+
+
+def _spool_camera_data(df: pd.DataFrame, spool: SpoolWriter | None) -> tuple[pd.DataFrame, int]:
+    """``df`` with each ``data`` value that ``SpoolWriter.put`` accepts replaced by its ``SpoolRef``, and its payload bytes.
+
+    Returns ``df`` itself without a spool, and with no payload bytes without
+    a ``data`` column.
+    """
+    if "data" not in df.columns:
+        return df, 0
+    payload_bytes = sum(payload_nbytes(value) for value in df["data"])
+    if spool is not None:
+        # Rebuilt column by column rather than with ``df.assign``: on
+        # pandas 2, the columns ``assign`` keeps can be views of the block
+        # that also holds the old ``data`` column, which would keep every
+        # spooled payload in memory as long as the DataFrame lives.
+        refs = [spool.put(value) for value in df["data"]]
+        df = pd.DataFrame({column: refs if column == "data" else df[column] for column in df.columns}, index=df.index)
+    return df, payload_bytes
+
+
+def _concat_windows(windows: list[pd.DataFrame]) -> pd.DataFrame:
+    """Concatenate one topic's window DataFrames into what one call over their union returns.
+
+    The windows are the SDK's DataFrames, or for a nested still image one
+    camera's :func:`select_message_field` of each.
+
+    A column with no value in a window has a dtype of its own there: on
+    pandas 3 an all-null string column is ``object``, not ``str``, and the
+    concatenated column would be ``object``, holding ``None`` where one call
+    holds NaN. Such a column takes the dtype the column has in the windows
+    where it has values, so its nulls come out as one call's do. Empty
+    windows add no rows and are left out; when every window is empty, the
+    first is returned as it was built.
+    """
+    filled = [window for window in windows if len(window)]
+    if len(filled) <= 1:
+        return filled[0] if filled else windows[0]
+    valued_dtypes: dict[str, set] = {}
+    for window in filled:
+        for column in window.columns:
+            if window[column].notna().any():
+                valued_dtypes.setdefault(column, set()).add(window[column].dtype)
+    aligned = []
+    for window in filled:
+        for column in window.columns:
+            dtypes = valued_dtypes.get(column, set())
+            if len(dtypes) == 1 and window[column].dtype not in dtypes and window[column].isna().all():
+                try:
+                    window = window.astype({column: next(iter(dtypes))})
+                except (TypeError, ValueError):
+                    pass  # e.g. an integer column, which cannot hold a null; left as it is
+        aligned.append(window)
+    return pd.concat(aligned)
 
 
 def _run_topic_fetches(
     items: list[_TopicWorkItem],
     *,
     max_workers: int = _TOPIC_FETCH_THREADS,
+    spool: SpoolWriter | None = None,
 ) -> dict[tuple[str, str], list[Any]]:
     """Fetch every work item concurrently and bucket by ``(spec_kind, spec_key)``.
 
     Items sharing ``(topic_id, start_ns, end_ns, sorted(message_paths), fetch
-    shape, resize)`` collapse to a single fetch whose result fans out to every
+    shape)`` collapse to a single fetch whose result fans out to every
     requester — catches the pathological case of two specs pinned to the same
-    topic without paying for it in the common case. The shape and resize are
-    part of the key because they change what the fetch *returns*: a DataFrame,
-    encoded-image rows, or decoded frames at a particular resolution.
+    topic without paying for it in the common case. The shape is part of the
+    key because it changes what the fetch *returns*: a DataFrame, a camera
+    DataFrame whose ``data`` may hold spool references (one per field for
+    nested still images), encoded-image rows, or compressed-video frame
+    references.
+
+    ``spool`` is handed to every fetch; see :func:`_fetch_one`.
 
     The key has no ``field``. A nested compressed-video item's message paths
     already start with its field, so items at different fields never share a
-    decode. A DataFrame fetch is split by field as it fans out instead: each
-    requester with a ``field`` receives :func:`select_message_field` of the
-    shared DataFrame. Still images nested at different paths of one topic
-    request the same message paths (see :meth:`DataCollection._build_work_list`),
-    so they share one fetch.
+    decode. Still images nested at different paths of one topic request the
+    same message paths (see :meth:`DataCollection._build_work_list`), so they
+    share one fetch, which is split by field instead: it is handed every
+    requester's ``field``, returns each field's camera DataFrame with its
+    payloads spooled (see :func:`_fetch_one`), and each requester receives
+    its own.
 
     The returned per-spec lists are ordered by ``submission_idx`` so the
     downstream ``pd.concat`` always sees rows in deterministic source-order.
@@ -1142,12 +1253,17 @@ def _run_topic_fetches(
             it.end_ns,
             tuple(sorted(it.message_paths_include or ())),
             _FETCH_SHAPE.get(it.spec_kind, "dataframe"),
-            it.resize,
         )
 
     unique: dict[tuple, _TopicWorkItem] = {}
+    # Per fetch, the ``image.field`` of each nested still image it serves, in
+    # request order (a dict as an ordered set).
+    nested_fields: dict[tuple, dict[str, None]] = {}
     for it in items:
-        unique.setdefault(_dedup_key(it), it)
+        key = _dedup_key(it)
+        unique.setdefault(key, it)
+        if it.spec_kind == "video_msgs" and it.field is not None:
+            nested_fields.setdefault(key, {})[it.field] = None
 
     # Cap threads at the number of *distinct* fetches: no point spinning up
     # idle workers, and callers nest this inside a process pool where
@@ -1156,7 +1272,7 @@ def _run_topic_fetches(
     results_by_key: dict[tuple, Any] = {}
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {
-            executor.submit(_fetch_one, item): key
+            executor.submit(_fetch_one, item, spool, tuple(nested_fields.get(key, ()))): key
             for key, item in unique.items()
         }
         for fut, key in futures.items():
@@ -1165,8 +1281,8 @@ def _run_topic_fetches(
     bucketed: dict[tuple[str, str], list[tuple[int, Any]]] = {}
     for it in items:
         result = results_by_key[_dedup_key(it)]
-        if it.field is not None and it.spec_kind not in _FETCH_SHAPE:
-            result = select_message_field(result, it.field, it.topic_name)
+        if it.spec_kind == "video_msgs" and it.field is not None:
+            result = result[it.field]
         bucketed.setdefault((it.spec_kind, it.spec_key), []).append(
             (it.submission_idx, result),
         )
@@ -1230,6 +1346,7 @@ class DataCollection:
         topics: dict[str, list[roboto.Topic]],
         start_time_ns: int,
         end_time_ns: int,
+        spool: SpoolWriter | None = None,
     ):
         """
         Initialize DataCollection by loading all topics specified in the contract.
@@ -1239,6 +1356,10 @@ class DataCollection:
             topics: Dictionary mapping topic name to list of Topic objects
             start_time_ns: Start time in nanoseconds (for filtering data)
             end_time_ns: End time in nanoseconds (for filtering data)
+            spool: Where to write camera payloads as each fetch returns. The
+                camera data then holds ``SpoolRef`` s, which stay readable
+                until the caller deletes the spool file. Without one, the
+                payloads stay in memory.
         """
         from .logger import logger
 
@@ -1246,6 +1367,7 @@ class DataCollection:
         self.topics = topics
         self.start_time_ns = start_time_ns
         self.end_time_ns = end_time_ns
+        self.spool = spool
         self.observations: dict[str, pd.DataFrame] = {}
         self.videos: dict[str, pd.DataFrame] = {}
         self.actions: dict[str, pd.DataFrame] = {}
@@ -1255,7 +1377,7 @@ class DataCollection:
         self.resolved_features: dict[str, tuple[int, list[str]]] = {}
 
         work_list = self._build_work_list(contract, topics, start_time_ns, end_time_ns)
-        raw_by_spec = _run_topic_fetches(work_list)
+        raw_by_spec = _run_topic_fetches(work_list, spool=spool)
 
         # Fixed loader order (videos → actions → observations → tasks) pins
         # the insertion order of ``self.{videos,actions,observations,tasks}``,
@@ -1286,7 +1408,7 @@ class DataCollection:
         work_list: list[_TopicWorkItem] = []
         submission_idx = 0
 
-        def _append(spec_kind, spec_key, topic_name, topic_list, message_paths, resize=None, field=None):
+        def _append(spec_kind, spec_key, topic_name, topic_list, message_paths, field=None):
             nonlocal submission_idx
             for topic in topic_list:
                 if not _topic_intersects_window(topic, start_time_ns, end_time_ns):
@@ -1300,7 +1422,6 @@ class DataCollection:
                     end_ns=end_time_ns,
                     message_paths_include=message_paths,
                     submission_idx=submission_idx,
-                    resize=resize,
                     field=field,
                 ))
                 submission_idx += 1
@@ -1310,7 +1431,7 @@ class DataCollection:
             for video in contract.videos
         }
         # Every still image nested in one topic is read by one fetch of all
-        # their message paths, which ``_run_topic_fetches`` splits per spec.
+        # their message paths, which the fetch splits into one camera per spec.
         # Each message carries every camera nested in it, and an MCAP-backed
         # read downloads every message whole whatever paths it requests, so a
         # fetch per camera would download the topic once per camera.
@@ -1337,9 +1458,7 @@ class DataCollection:
             elif field is not None:
                 paths = [f"{field}.{path}" for path in paths]
             _append(
-                spec_kind, video.key, video.topic, video_topics, paths,
-                resize=image_resize(video) if spec_kind == "video_stream" else None,
-                field=field,
+                spec_kind, video.key, video.topic, video_topics, paths, field=field,
             )
 
         for action in contract.actions:
@@ -1524,8 +1643,9 @@ class DataCollection:
         Routes on :func:`video_spec_kind`:
           - ``video_file`` → rows flattened from ``topic.get_data()`` tuples in
             the fetch step (``video`` / ``avi_video`` / ``mp4_video``).
-          - ``video_stream`` → already-decoded ``{timestamp, frame}`` rows from
-            the compressed-video GOP decode in the fetch step.
+          - ``video_stream`` → ``{timestamp, frame}`` rows from the
+            compressed-video probe in the fetch step, ``frame`` a
+            ``VideoFrameRef``.
           - ``video_msgs`` → the structured message-path DataFrame
             (``CompressedImage``, ``Image``).
         """
@@ -1557,7 +1677,7 @@ class DataCollection:
                             "No compressed-video frames in range for topic: %s", video.topic,
                         )
                     logger.debug(
-                        "Decoded %d frames from %s (compressed video)",
+                        "Probed %d frames from %s (compressed video)",
                         len(data), video.topic,
                     )
                 else:

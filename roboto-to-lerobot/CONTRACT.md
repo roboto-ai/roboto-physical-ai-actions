@@ -547,6 +547,25 @@ register it in `src/roboto_to_lerobot/decoders.py` via
 Supported `Image` encodings: `rgb8`, `bgr8`, `mono8`, `rgba8`, `bgra8`, `8UC1`
 (decodes as mono8).
 
+While an episode is built and written, its camera messages wait in a file on
+the action's local disk rather than in memory, and each frame is read back
+from that file just before it is decoded and written. The file is deleted as
+soon as its episode is written or skipped. These files take as much disk as
+the recorded camera messages of the episodes that are being built or waiting
+to be written: up to `pool_size` + 4 episodes in each shard. The shards also
+share half of the disk space that is free when the conversion starts, in
+equal parts: a shard starts an episode only when the episode's camera
+messages fit in its part together with those of its other episodes in
+flight. For an episode that has not been read yet, the shard estimates its
+camera messages from the time range read for the episode and the bytes per
+second that the first event recorded, or that any finished episode recorded
+if that is more. A shard with no other episode in flight always starts the
+next one, so an episode larger than the shard's part is converted alone. A
+camera is read in time windows: the first covers 10 seconds of its messages,
+and each later one is sized to hold about 64 MB. Each window is written to
+the file before the next is read, so the memory that reading a camera takes
+does not grow with the length of the episode.
+
 #### Compressed video
 
 Topics that Roboto ingestion tags `compressedVideo` store one encoded video
@@ -554,8 +573,11 @@ Topics that Roboto ingestion tags `compressedVideo` store one encoded video
 the middle of a group of pictures (GOP) can only be decoded together with the
 frames back to its keyframe. The converter handles that: it decodes each
 episode's whole time range in one pass, walking back up to 10 s to find the
-keyframe that anchors the range. Declare the topic's real schema name
-(`foxglove_msgs/msg/CompressedVideo`, `foxglove_msgs/CompressedVideo`, or
+keyframe that anchors the range. The pass runs twice: once while fetching,
+to learn which frames decode, and again while the episode is written, keeping
+only the few decoded frames about to be written. A camera's memory use
+therefore does not grow with the episode's length. Declare the topic's real
+schema name (`foxglove_msgs/msg/CompressedVideo`, `foxglove_msgs/CompressedVideo`, or
 `foxglove.CompressedVideo`) — declaring such a topic as `CompressedImage` is
 refused with an explanatory error rather than silently producing broken frames.
 
@@ -564,9 +586,6 @@ Notes and limits:
 - Decoding needs the `roboto[video]` extra (PyAV); it ships with the action image.
 - The codec is read from each message's `format` field. A codec outside
   H.264/H.265/VP9/AV1 fails the conversion instead of dropping the camera.
-- `image.resize` is applied as frames are decoded, which is what keeps an
-  episode's worth of frames in memory at the target resolution rather than the
-  source resolution.
 - Frames whose keyframe is unreachable are skipped with a warning; a range where
   *nothing* decodes fails the conversion.
 - `gen-node` refuses compressed video: a live ROS node holds no GOP state and

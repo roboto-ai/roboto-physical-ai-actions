@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from importlib.metadata import version as _pkg_version
 from multiprocessing.connection import wait as _wait_for_processes
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import pandas as pd
 import roboto
@@ -58,7 +58,7 @@ from .event_worker import (
     _worker_init,
     topic_descriptors_from_topics,
 )
-from .lerobot import generate_frames, materialize_deferred
+from .lerobot import episode_video_reader, generate_frames, materialize_deferred
 from .logger import logger
 from .merge_v21 import merge_v21_entries
 from .output_publish import (
@@ -75,6 +75,7 @@ from .output_publish import (
     upload_staged_output,
 )
 from .robot_type import resolve_robot_type
+from .spool import SpoolWriter
 from .stderr_filter import (
     disable_progress_bars,
     install_svt_stderr_filter,
@@ -155,9 +156,29 @@ _ENCODER_THREADS_ENV = "ROBOTO_TO_LEROBOT_ENCODER_THREADS"
 # hatch for external benchmark sweeps.
 _SHARD_COUNT_ENV = "ROBOTO_TO_LEROBOT_SHARD_COUNT"
 # Headroom on the in-flight submission window so the main thread can drain
-# the head-of-line future while workers continue churning. Resident memory
-# peaks around (pool_size + this) × episode_payload_size.
+# the head-of-line future while workers continue churning. Up to
+# (pool_size + this) episodes are being built or waiting to be written at
+# once; with a spool directory, their camera payloads wait in spool files on
+# disk rather than in memory, and ``_SPOOL_DISK_SHARE`` bounds those files.
 _POOL_IN_FLIGHT_HEADROOM = 4
+# The share of the local disk's free space, measured as the conversion
+# starts, that the spool files of the episodes in flight may take, split
+# evenly among the shards. The spool files are the only files on that disk
+# whose size grows with the number of episodes in flight, but other files
+# grow as the conversion runs: the dataset is written there, and LeRobot
+# 0.3.3 (v2.1) keeps a PNG of every frame of the episode it is encoding
+# there. Half for the spool leaves the other half for those. On the
+# default 200 GB compute disk and one shard, that half is about 100 GB of
+# camera messages. Five minutes of one 30 fps 640x480 camera take about
+# 0.5 GB as JPEG and about 8 GB as raw RGB images. With up to about ten
+# JPEG cameras, the half holds more five-minute episodes than the
+# ``pool_size + _POOL_IN_FLIGHT_HEADROOM`` that can be in flight when
+# ``pool_size`` takes its default (at most ``_POOL_SIZE_CAP``). With raw
+# cameras it holds far fewer, about four episodes of three cameras, so later
+# episodes start only as earlier ones are written, instead of filling the
+# disk.
+# CONTRACT.md describes this bound.
+_SPOOL_DISK_SHARE = 0.5
 # The file in the dataset's ``meta/`` that records where the dataset and each
 # of its episodes came from. The Lance converter copies ``meta/`` whole.
 _LINEAGE_NAME = "roboto_lineage.json"
@@ -411,6 +432,53 @@ def _stamp_output_files(
         changeset_manager.put_fields(relative_path, {**stamp, **extra_by_path.get(relative_path, {})})
 
 
+class _SpoolBudget(NamedTuple):
+    """How much spool one shard's episodes in flight may hold, and how much an episode is expected to hold.
+
+    ``max_bytes`` bounds the spool files of the episodes a shard's workers
+    are building or that wait to be written. ``bytes_per_ns`` is how many
+    spool bytes an episode takes per nanosecond of its fetch range, as
+    measured on the first event, which the main process fetches before any
+    worker starts. Camera messages arrive at a steady rate, so an episode's
+    spool grows with its fetch range, and the drain raises the rate to that of
+    any episode that took more.
+    """
+
+    max_bytes: int
+    bytes_per_ns: float
+
+
+def _spool_budget(spool_dir: Path, shard_count: int, first_spool_path: str, first_fetch_ns: int) -> _SpoolBudget:
+    """The :py:class:`_SpoolBudget` of each of ``shard_count`` shards writing spool files to ``spool_dir``.
+
+    ``first_spool_path`` is the first event's spool file, filled by a fetch
+    of ``first_fetch_ns`` nanoseconds.
+
+    No test covers this arithmetic: the tests of :py:func:`_run_pool_drain`
+    pass it a :py:class:`_SpoolBudget` directly, and a test of this function
+    would only restate the arithmetic against a patched
+    ``shutil.disk_usage``.
+    """
+    free = shutil.disk_usage(spool_dir).free
+    return _SpoolBudget(
+        max_bytes=int(free * _SPOOL_DISK_SHARE) // max(1, shard_count),
+        bytes_per_ns=os.path.getsize(first_spool_path) / max(1, first_fetch_ns),
+    )
+
+
+def _fetch_ns(task: EventTask) -> int:
+    """The length of the range a worker fetches for ``task``: the event plus its buffers and action lead."""
+    return task.end_time_ns - task.start_time_ns + 2 * task.buffer_ns + task.action_lead_ns
+
+
+def _spool_size(path: str | None) -> int:
+    """The size of an episode's spool file, or 0 when it has none or it is gone."""
+    try:
+        return os.path.getsize(path) if path else 0
+    except OSError:
+        return 0
+
+
 class _DrainAccum:
     """Mutable counters shared between the drain loop and its caller.
 
@@ -551,7 +619,8 @@ def _preload_episode(
     The first event's data is already loaded to discover the features, so
     building its episode here saves fetching it again in a worker. As in a
     worker, image decoding is left to the drain, which decodes each frame
-    just before the writer takes it.
+    just before the writer takes it, and the camera payloads stay in
+    ``episode_data``'s spool file, if it has one.
 
     A failure is logged and not recorded as a skip: the caller then submits
     the event to the pool like every other event, and what the pool does with
@@ -578,6 +647,7 @@ def _preload_episode(
         return None
     return WorkerEpisode(
         event_idx=event_idx, task_label=task, frames=frames, dropped_frames=tuple(dropped_frames),
+        spool_path=episode_data.spool.path if episode_data.spool is not None else None,
     )
 
 
@@ -637,6 +707,9 @@ def _drain_one_episode(
 
     Module-level so the shard subprocess can call the same code path the
     single-writer drain uses.
+
+    Deletes the episode's spool file, if it has one, whether or not the
+    episode is saved.
     """
     shard_tag = _shard_tag(shard_idx)
     logger.info(
@@ -647,14 +720,20 @@ def _drain_one_episode(
     # its decoded images are freed once the writer is done with them rather
     # than when the episode ends: a minute of one 1080p camera at 30 fps is
     # about 11 GB decoded. The caller still holds the episode, so the list
-    # itself must let go of the frames.
+    # itself must let go of the frames. Compressed video is decoded here, a
+    # few frames ahead of the writer, by one reader over the whole episode.
     frames = episode.frames
-    for i, frame in enumerate(frames):
-        frames[i] = None
-        materialize_deferred(frame, video_specs_by_key)
-        writer.add_frame(frame, task=episode.task_label)
+    try:
+        video_reader = episode_video_reader(frames)
+        for i, frame in enumerate(frames):
+            frames[i] = None
+            materialize_deferred(frame, video_specs_by_key, video_reader)
+            writer.add_frame(frame, task=episode.task_label)
+        writer.save_episode()
+    finally:
+        if episode.spool_path is not None:
+            Path(episode.spool_path).unlink(missing_ok=True)
     frame_count = len(frames)
-    writer.save_episode()
     accumulator.episode_to_event.append({
         "episode_index": accumulator.total_episodes,
         "event_id": event_id,
@@ -688,6 +767,8 @@ def _run_pool_drain(
     preloaded_episode=None,
     shard_idx: int | None = None,
     on_episode_saved: Callable[[dict], None] | None = None,
+    spool_dir: str | None = None,
+    spool_budget: _SpoolBudget | None = None,
 ) -> None:
     """Drive a ``ProcessPoolExecutor`` and drain ``drain_order`` in order.
 
@@ -713,7 +794,44 @@ def _run_pool_drain(
     ``on_episode_saved``, if given, is called with an event's
     ``drain_order`` entry right after its episode is saved. An exception it
     raises is not recorded as a skip; it ends the drain.
+
+    ``spool_dir``, if given, is the existing directory where the workers
+    write each episode's spool file (see :func:`_worker_init`).
+
+    With ``spool_budget``, a task is also submitted only while the spool
+    bytes of the episodes in flight fit ``spool_budget.max_bytes``, counting
+    the task: a finished episode that waits to be drained counts its spool
+    file's size, and an episode still being built, like the task itself,
+    counts its fetch range times the highest bytes per nanosecond seen (see
+    :py:class:`_SpoolBudget`). A task is always submitted when nothing else
+    is in flight, so an episode larger than the budget is converted, alone.
+    Tasks are submitted in drain order, so the event the drain waits for
+    next is always in flight.
     """
+    # The drain waits on events in ``drain_order``. If tasks were submitted
+    # in another order (the main process appends the first event's task last
+    # when it cannot build that event itself), a full budget could hold back
+    # the task of the next event to drain while the drain waits for it.
+    drain_position = {meta["event_idx"]: position for position, meta in enumerate(drain_order)}
+    pool_tasks = sorted(pool_tasks, key=lambda task: drain_position[task.event_idx])
+    fetch_ns_by_event = {task.event_idx: _fetch_ns(task) for task in pool_tasks}
+    bytes_per_ns = spool_budget.bytes_per_ns if spool_budget is not None else 0.0
+
+    def _admits(task: EventTask) -> bool:
+        """Whether ``task`` may be submitted now, under the in-flight and spool limits the docstring above describes."""
+        if not submitted:
+            return True
+        if len(submitted) >= max_in_flight:
+            return False
+        if spool_budget is None:
+            return True
+        held = bytes_per_ns * fetch_ns_by_event[task.event_idx]
+        for event_idx, future in submitted.items():
+            if not future.done():
+                held += bytes_per_ns * fetch_ns_by_event[event_idx]
+            elif not future.cancelled() and future.exception() is None:
+                held += _spool_size(future.result().spool_path)
+        return held <= spool_budget.max_bytes
 
     def _drain(meta: dict, episode) -> None:
         try:
@@ -766,7 +884,7 @@ def _run_pool_drain(
         max_workers=pool_size,
         mp_context=ctx,
         initializer=_worker_init,
-        initargs=(descriptors_by_ds, contracts_by_ds),
+        initargs=(descriptors_by_ds, contracts_by_ds, spool_dir),
     )
     submitted: dict[int, Future] = {}
     next_to_submit = 0
@@ -779,10 +897,7 @@ def _run_pool_drain(
             ):
                 _drain(meta, preloaded_episode)
                 continue
-            while (
-                next_to_submit < len(pool_tasks)
-                and len(submitted) < max_in_flight
-            ):
+            while next_to_submit < len(pool_tasks) and _admits(pool_tasks[next_to_submit]):
                 t = pool_tasks[next_to_submit]
                 try:
                     submitted[t.event_idx] = pool.submit(
@@ -805,6 +920,7 @@ def _run_pool_drain(
                     shard_idx=shard_idx,
                 )
                 continue
+            bytes_per_ns = max(bytes_per_ns, _spool_size(episode.spool_path) / max(1, fetch_ns_by_event[event_idx]))
             _drain(meta, episode)
     except BaseException:
         # ``cancel_futures=True`` drops pending tasks immediately rather
@@ -1001,6 +1117,8 @@ def _run_shard_subprocess(
     result_path: str,
     video_encoding: dict | None = None,
     episode_conn: Connection | None = None,
+    spool_dir: str | None = None,
+    spool_budget: _SpoolBudget | None = None,
 ) -> None:
     """Entrypoint for a single shard process.
 
@@ -1080,6 +1198,8 @@ def _run_shard_subprocess(
             accumulator=accumulator,
             shard_idx=shard_idx,
             on_episode_saved=on_episode_saved,
+            spool_dir=spool_dir,
+            spool_budget=spool_budget,
         )
         writer.finalize()
         result.update({
@@ -1121,6 +1241,8 @@ def _spawn_shards(
     log_level: int,
     video_encoding: dict | None = None,
     on_episodes: Callable[[list[dict]], None] | None = None,
+    spool_dir: str | None = None,
+    spool_budget: _SpoolBudget | None = None,
 ) -> list[dict]:
     """Spawn one process per shard, wait for all, return per-shard results.
 
@@ -1141,6 +1263,9 @@ def _spawn_shards(
     sees every shard's traceback in one place instead of chasing
     stale-pid output. The result list is sorted by ``shard_idx`` so
     downstream aggregation runs in original chronological order.
+
+    ``spool_dir`` and ``spool_budget`` are passed to every shard's worker
+    pool (see :func:`_run_pool_drain`).
     """
     shard_count = len(chunks_drain)
     ctx = mp.get_context("spawn")
@@ -1194,6 +1319,8 @@ def _spawn_shards(
                 "drain_order": chunks_drain[i],
                 "result_path": str(result_path),
                 "episode_conn": episode_conn,
+                "spool_dir": spool_dir,
+                "spool_budget": spool_budget,
             },
             name=f"shard-{i:03d}",
         )
@@ -1900,7 +2027,23 @@ def main(context: roboto.InvocationContext) -> None:
     one event or one session. The contract comes from the org's assets, and
     the export goes to the invocation's upload destination or to a new
     dataset (see ``output_publish``); the invocation's dataset is not used.
+
+    The episodes' camera payloads wait in spool files under ``_spool`` in the
+    invocation's input directory, which the export is never uploaded from.
+    Roboto puts the input and output directories side by side in the
+    invocation's workspace, so the spool files are on the disk the dataset
+    is written to. The spool directory is removed when the conversion ends,
+    whether it succeeds or fails.
     """
+    spool_dir = context.input_dir / "_spool"
+    try:
+        _convert_collection(context, spool_dir)
+    finally:
+        shutil.rmtree(spool_dir, ignore_errors=True)
+
+
+def _convert_collection(context: roboto.InvocationContext, spool_dir: Path) -> None:
+    """Convert the collection as :func:`main` describes, creating ``spool_dir`` for the spool files."""
     # Install before any LeRobotWriter.create (i.e. before the libsvtav1
     # encoder starts) so SVT-AV1's fd-2 banner output is filtered out at
     # the source. Spawned shard/event-worker children inherit the redirect.
@@ -1970,17 +2113,23 @@ def main(context: roboto.InvocationContext) -> None:
     subfolder = context.output_dir / context.invocation_id
     dataset_root = subfolder / LEROBOT_ROOT
     dataset_root.parent.mkdir(parents=True, exist_ok=True)
+    spool_dir.mkdir(parents=True, exist_ok=True)
 
     first_resolved = prepared[first_ds_id].contract
     first_topics = prepared[first_ds_id].topics
 
     logger.info("Preloading first event to discover feature shapes...")
+    first_spool = SpoolWriter(spool_dir, prefix="first-event-")
+    first_fetch_start_ns = first_event.start_time - buffer_ns
+    first_fetch_end_ns = first_event.end_time + buffer_ns + action_lead_ns
     first_data = DataCollection(
         contract=first_resolved,
         topics=first_topics,
-        start_time_ns=first_event.start_time - buffer_ns,
-        end_time_ns=first_event.end_time + buffer_ns + action_lead_ns,
+        start_time_ns=first_fetch_start_ns,
+        end_time_ns=first_fetch_end_ns,
+        spool=first_spool,
     )
+    first_spool.close()
 
     encoder_threads = _resolve_encoder_threads(
         context.get_optional_parameter("encoder_threads"),
@@ -2067,6 +2216,14 @@ def main(context: roboto.InvocationContext) -> None:
         shard_count, pool_size, encoder_threads,
         _TOPIC_FETCH_THREADS,
     )
+    spool_budget = _spool_budget(
+        spool_dir, shard_count, first_spool.path, first_fetch_end_ns - first_fetch_start_ns,
+    )
+    logger.info(
+        "Spooled camera messages in flight: up to %.1f GB per shard; "
+        "the first event spooled %.1f MB per second of its time range.",
+        spool_budget.max_bytes / 1e9, spool_budget.bytes_per_ns * 1e3,
+    )
 
     accumulator = _DrainAccum()
     recipe = recipe_hash(
@@ -2081,6 +2238,7 @@ def main(context: roboto.InvocationContext) -> None:
         # Every episode is written by a shard process, so the
         # preloaded first event is only needed for feature discovery.
         del first_data
+        first_spool.discard()
         _convert_with_episode_cache(
             cache=episode_cache,
             recipe=recipe,
@@ -2103,6 +2261,8 @@ def main(context: roboto.InvocationContext) -> None:
             video_specs_by_key=video_specs_by_key,
             descriptors_by_ds=descriptors_by_ds,
             log_level=context.log_level,
+            spool_dir=str(spool_dir),
+            spool_budget=spool_budget,
         )
     elif shard_count == 1:
         # Single-writer path — keep the preloaded-event optimisation: the
@@ -2172,11 +2332,12 @@ def main(context: roboto.InvocationContext) -> None:
             ref_ts=preloaded_ref_ts,
         )
         # Free the first event's fetched data now rather than after the whole
-        # drain. The preloaded episode keeps only the values its frames use,
-        # and once nothing else holds the video decoded at fetch time, the
-        # drain frees each of those frames as it writes it.
+        # drain. The preloaded episode keeps only the values its frames use.
         del first_data
+        # The preloaded episode's frames refer to the first event's spool
+        # file, which the drain deletes; without that episode, nothing does.
         if preloaded_episode is None:
+            first_spool.discard()
             pool_tasks.append(EventTask(
                 event_idx=preloaded_event_idx,
                 event_id=getattr(preloaded_event, "event_id", None),
@@ -2206,6 +2367,8 @@ def main(context: roboto.InvocationContext) -> None:
             accumulator=accumulator,
             preloaded_event_idx=preloaded_event_idx,
             preloaded_episode=preloaded_episode,
+            spool_dir=str(spool_dir),
+            spool_budget=spool_budget,
         )
         writer.finalize()
         # Same failure mode the sharded path guards against in
@@ -2229,6 +2392,7 @@ def main(context: roboto.InvocationContext) -> None:
         # Free the feature-discovery DataCollection before spawning so each
         # shard does not inherit a stale copy of the first event's payload.
         del first_data
+        first_spool.discard()
         chunks_drain, chunks_tasks = _partition_shards(
             matched, matched_events,
             shard_count=shard_count,
@@ -2274,6 +2438,8 @@ def main(context: roboto.InvocationContext) -> None:
             descriptors_by_ds=descriptors_by_ds,
             contracts_by_ds=contracts_by_ds,
             log_level=context.log_level,
+            spool_dir=str(spool_dir),
+            spool_budget=spool_budget,
         )
         # ``shard_results`` (unfiltered) still feeds every fold-in below —
         # only the aggregation call itself should see empty shards excluded.
