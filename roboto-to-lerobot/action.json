@@ -35,7 +35,7 @@
         },
         {
             "name": "contract",
-            "description": "Path, in the org's assets, of the contract YAML that defines which Roboto topics to read and how they map to LeRobot state, action, and video features, for example 'lerobot-contracts/my_robot.yaml' — see https://docs.roboto.ai/reference/roboto-to-lerobot-contract.html for the contract schema. The run fails before converting if no file is at that path, or if asset storage is not enabled for the org. Every export archives the contract's bytes and records its path and sha256.",
+            "description": "Path, in the org's assets, of the contract YAML that defines which Roboto topics to read and how they map to LeRobot state, action, and video features, for example 'lerobot-contracts/my_robot.yaml' — see https://docs.roboto.ai/reference/roboto-to-lerobot-contract.html for the contract schema. The run fails before converting if no file is at that path. Every export archives the contract's bytes and records its path and sha256.",
             "required": true
         },
         {
@@ -71,7 +71,7 @@
         },
         {
             "name": "episode_cache",
-            "description": "Set to 'true' to cache each converted episode in the org's assets, so a re-export converts only new or changed events or sessions. Caching requires org asset storage to be enabled for your org; where it is not enabled, this parameter has no effect: the action logs a warning and converts every event. Each episode is stored once, as a one-episode LeRobot dataset in '.lerobot-cache/', a hidden folder in the org's assets, keyed by the contract, the converter source, the lerobot version, the event or session and its source topics. At most shard_count processes convert the episodes missing from the cache, on both variants, and each new entry is uploaded as soon as it is converted. The export then merges cached and new episodes, always in chronological order, and records which episodes came from the cache in the dataset's lineage file, meta/roboto_lineage.json. Leave unset or 'false' to convert every event without the cache. Both variants act on it, each caching episodes in its own LeRobot format (v2.1 or v3.0).",
+            "description": "Set to 'true' to cache each converted episode in the org's assets, so a re-export converts only new or changed events or sessions. Each episode is stored once, as a one-episode LeRobot dataset in '.lerobot-cache/', a hidden folder in the org's assets, keyed by the contract, the converter source, the lerobot version, the event or session and its source topics. At most shard_count processes convert the episodes missing from the cache, on both variants, and each new entry is uploaded as soon as it is converted. The export then merges cached and new episodes, always in chronological order, and records which episodes came from the cache in the dataset's lineage file, meta/roboto_lineage.json. Leave unset or 'false' to convert every event without the cache. Both variants act on it, each caching episodes in its own LeRobot format (v2.1 or v3.0).",
             "required": false
         },
         {
