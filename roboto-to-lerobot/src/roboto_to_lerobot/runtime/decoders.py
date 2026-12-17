@@ -129,10 +129,9 @@ del _video_schema
 # lerobot.generate_frames. This skips depth_to_uint8_rgb entirely, so the
 # contract's units/range/colormap/invalid keys are NOT honoured for depth
 # today. The depth_to_uint8_rgb pipeline is kept intact so that the day the
-# SDK serves real 16-bit depth, only this TEMP block needs to be removed.
+# SDK serves real 16-bit depth, only the TEMP block in _dec_raw_image needs to
+# be removed.
 # -----------------------------------------------------------------------------
-
-
 @register_decoder("sensor_msgs/msg/Image", dtype="video")
 def _dec_raw_image(msg: Any, spec: ObservationSpec) -> np.ndarray:
     """Decode a raw sensor_msgs/Image to HWC uint8 RGB.
@@ -148,7 +147,7 @@ def _dec_raw_image(msg: Any, spec: ObservationSpec) -> np.ndarray:
 
     # ------------------- TEMP SDK workaround (depth only) --------------------
     # Remove this block when roboto Topic.get_data* can serve original bytes.
-    if encoding in DEPTH_ENCODINGS and is_compressed_image(data):
+    if encoding in DEPTH_ENCODINGS and is_compressed_image(data, height, width, encoding):
         # SDK handed us a JPEG/PNG preview instead of raw depth; fall back to
         # the same path as CompressedImage — no depth math, just a color frame
         # that the downstream resize step will handle.
@@ -267,8 +266,8 @@ def _dec_joint_trajectory(msg: Any, spec: ActionSpec) -> dict:
     Args:
         msg: Pandas Series from Roboto with flattened columns like:
              - 'header.stamp.sec', 'header.stamp.nanosec'
-             - 'joint_names' (list)
-             - 'points' (defaultlist of point objects)
+             - 'joint_names' (array of str)
+             - 'points' (array of point dicts)
         spec: ActionSpec with selector.names for joint filtering
 
     Returns:
@@ -319,14 +318,12 @@ def _dec_joint_trajectory(msg: Any, spec: ActionSpec) -> dict:
     values = []
 
     for point in points:
-        # Points are objects with attributes (from Roboto's defaultlist)
-        # Access time_from_start and positions
+        # A point is a dict in a Roboto row and an object with attributes
+        # in a ROS message.
         if hasattr(point, 'time_from_start'):
-            # Object with attributes
             offset_ns = ros_time_to_nanoseconds(point.time_from_start.sec, point.time_from_start.nanosec)
             positions = point.positions
         elif isinstance(point, dict):
-            # Dict format (fallback)
             time_from_start = point['time_from_start']
             offset_ns = ros_time_to_nanoseconds(time_from_start['sec'], time_from_start['nanosec'])
             positions = point['positions']

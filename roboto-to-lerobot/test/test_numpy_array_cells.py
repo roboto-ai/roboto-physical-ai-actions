@@ -107,3 +107,22 @@ def test_raw_image_reads_pixels_and_png_previews(encoding, compressed):
     msg = pd.Series({"encoding": encoding, "height": 4, "width": 6, "data": data})
 
     assert np.array_equal(_dec_raw_image(msg, _spec()), pixels)
+
+
+@pytest.mark.parametrize(
+    ("encoding", "depth", "data", "expected"),
+    [
+        pytest.param("mono8", None, b"\xff\xd8\xff" * 8, np.tile([255, 216, 255], 8).reshape(4, 6, 1), id="jpeg-mono8"),
+        pytest.param(
+            "rgb8", None, b"\x89PNG\r\n\x1a\n" + bytes(64),
+            np.frombuffer(b"\x89PNG\r\n\x1a\n" + bytes(64), dtype=np.uint8).reshape(4, 6, 3), id="png-rgb8",
+        ),
+        # 0xD8FF mm is 55.551 m, 216/255 of the way through the range.
+        pytest.param("16UC1", {"range": [0.0, 65.535]}, b"\xff\xd8" * 24, np.full((4, 6, 1), 216), id="jpeg-depth"),
+    ],
+)
+def test_raw_image_whose_pixels_begin_with_a_file_signature_is_read_as_pixels(encoding, depth, data, expected):
+    msg = pd.Series({"encoding": encoding, "height": 4, "width": 6, "data": np.frombuffer(data, dtype=np.uint8)})
+    spec = SimpleNamespace(topic="/t", key="k", image={"depth": depth})
+
+    assert np.array_equal(_dec_raw_image(msg, spec), np.broadcast_to(expected, (4, 6, 3)))
