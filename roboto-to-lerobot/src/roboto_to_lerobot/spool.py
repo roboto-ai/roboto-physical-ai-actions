@@ -14,11 +14,9 @@ handoff and the drain move those references, and the writer reads one
 frame's bytes back just before decoding it.
 
 A reference also records the payload's Python type, and reading it back
-returns that type. The decoders branch on that type: the SDK's MCAP
-reader returns ``uint8[]`` fields as ``array.array('B')``, on which the
-PNG/JPEG signature checks in ``extract.py`` and ``runtime/decoders.py``
-(``data[:8] == b"..."``) are always false, so the same bytes as ``bytes``
-would take a different branch.
+returns that type, so a decoder is given the same value with or without a
+spool: ``bytes``, or for an MCAP ``uint8[]`` field a ``numpy.ndarray``
+(``array.array('B')`` before SDK 0.70).
 """
 
 from __future__ import annotations

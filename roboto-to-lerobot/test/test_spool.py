@@ -76,8 +76,8 @@ def _encoded(ext: str, image: np.ndarray) -> bytes:
 
 
 def _as(source: str, data: bytes) -> Any:
-    """``data`` as the SDK hands it over: MCAP ``uint8[]`` fields are ``array.array('B')``,
-    Parquet ``list<uint8>`` cells are ndarrays, Parquet binary cells are ``bytes``."""
+    """``data`` as the SDK hands it over: MCAP ``uint8[]`` fields are ndarrays
+    (``array.array('B')`` before SDK 0.70), Parquet ``list<uint8>`` cells are ndarrays, Parquet binary cells are ``bytes``."""
     return {"bytes": bytes, "array": lambda d: array.array("B", d),
             "ndarray": lambda d: np.frombuffer(d, dtype=np.uint8).copy()}[source](data)
 
@@ -101,7 +101,7 @@ def _rgb8_topic(source: str, height: int = 24, width: int = 32) -> _ImageTopic:
 
 
 def _png_depth_topic(source: str) -> _ImageTopic:
-    """A depth camera whose pixels arrive PNG-encoded, which the decoder recognizes only in ``bytes``."""
+    """A depth camera whose pixels arrive PNG-encoded."""
     depth = [np.full((24, 32), 1000 + i, dtype=np.uint16) for i in range(_FRAMES)]
     return _raw_image_topic("16UC1", [_encoded(".png", d) for d in depth], source)
 
@@ -162,7 +162,10 @@ COMPRESSED_IMAGE = "sensor_msgs/msg/CompressedImage"
     [
         pytest.param(_camera_contract(COMPRESSED_IMAGE), lambda: _compressed_image_topic(".jpg", "bytes"), id="jpeg"),
         pytest.param(_camera_contract(IMAGE, resize=None), lambda: _rgb8_topic("array"), id="raw-mcap"),
+        pytest.param(_camera_contract(IMAGE, resize=None), lambda: _rgb8_topic("ndarray"), id="raw-ndarray"),
         pytest.param(_camera_contract(IMAGE), lambda: _png_depth_topic("bytes"), id="png-in-raw"),
+        pytest.param(_camera_contract(IMAGE), lambda: _png_depth_topic("array"), id="png-in-raw-mcap"),
+        pytest.param(_camera_contract(IMAGE), lambda: _png_depth_topic("ndarray"), id="png-in-raw-ndarray"),
         pytest.param(_camera_contract(COMPRESSED_VIDEO),
                      lambda: _topic_with(_encode_h264_access_units(_FRAMES + 4, gop=5)), id="h264"),
     ],
@@ -183,33 +186,6 @@ def test_the_writer_receives_the_same_frames_with_and_without_a_spool(monkeypatc
         for key, value in expected.items():
             assert got[key].dtype == value.dtype, key
             np.testing.assert_array_equal(got[key], value, err_msg=key)
-
-
-@pytest.mark.parametrize(
-    ("contract", "topic"),
-    [
-        # The decoder recognizes PNG only in ``bytes``, so it reads these PNG
-        # depth bytes as raw 16-bit pixels and fails.
-        pytest.param(_camera_contract(IMAGE), lambda: _png_depth_topic("array"), id="png-in-raw-mcap"),
-        # The decoder compares an ndarray's first bytes to the PNG signature,
-        # which raises on an ndarray.
-        pytest.param(_camera_contract(IMAGE, resize=None), lambda: _rgb8_topic("ndarray"), id="raw-parquet-list"),
-    ],
-)
-def test_a_camera_that_fails_without_a_spool_fails_the_same_way_with_one(monkeypatch, tmp_path, contract, topic):
-    """A payload reads back from the spool as the type the SDK returned, so a camera whose decode fails on
-    that type fails with the same error with or without a spool."""
-    # Arrange
-    topics = {"/cam": [topic()]}
-
-    # Act
-    with pytest.raises(Exception) as in_memory:
-        _drain(contract, _build_episode(monkeypatch, contract, topics, spool_dir=None))
-    with pytest.raises(Exception) as spooled:
-        _drain(contract, _build_episode(monkeypatch, contract, topics, spool_dir=tmp_path))
-
-    # Assert
-    assert (spooled.type, str(spooled.value)) == (in_memory.type, str(in_memory.value))
 
 
 @pytest.mark.parametrize(

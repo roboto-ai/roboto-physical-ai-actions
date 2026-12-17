@@ -20,7 +20,8 @@ def ros_time_to_nanoseconds(sec: int, nsec: int) -> int:
     Returns:
         int64 nanoseconds since Unix epoch
     """
-    return int(sec * NANO_SEC_PER_SEC + nsec)
+    # int() first: the SDK keeps a stamp's recorded int32, which the product would overflow.
+    return int(sec) * NANO_SEC_PER_SEC + int(nsec)
 
 
 
@@ -254,7 +255,7 @@ def flatten_nested_array(
         )
 
         elements = row[array_field]
-        if not elements:
+        if elements is None or len(elements) == 0:
             logger.warning(
                 "Message at timestamp %d has empty '%s' array.",
                 base_ns,
@@ -365,8 +366,29 @@ _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC = b"\xff\xd8\xff"
 
 
+def is_compressed_image(data: Any, height: int, width: int, encoding: str) -> bool:
+    """Return whether a ``sensor_msgs/Image`` payload is a PNG or JPEG file instead of raw pixels.
+
+    ``data`` is any bytes-like payload the SDK returns: ``bytes``,
+    ``array.array`` or a ``uint8`` ``numpy.ndarray``.
+
+    Raw pixels can begin with the bytes of a file signature. A payload that
+    starts with one and has exactly the raw size of a ``height`` x ``width``
+    image in ``encoding`` is a file only if it also decodes as one.
+    """
+    if not bytes(data[:8]).startswith((_PNG_MAGIC, _JPEG_MAGIC)):
+        return False
+    layout = _ROS_IMAGE_DTYPE.get(encoding)
+    if layout is None:
+        return True
+    dtype, channels = layout
+    if memoryview(data).nbytes != height * width * channels * np.dtype(dtype).itemsize:
+        return True
+    return cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_UNCHANGED) is not None
+
+
 def _maybe_decode_compressed_image_bytes(
-    data: bytes, encoding: str
+    data: bytes, height: int, width: int, encoding: str
 ) -> np.ndarray | None:
     """Return a decoded ndarray if ``data`` is PNG/JPEG-compressed, else ``None``.
 
@@ -375,11 +397,7 @@ def _maybe_decode_compressed_image_bytes(
     byte count no longer matches H*W*channels, so we detect the container via
     magic bytes and decode with cv2 preserving the native bit depth.
     """
-    if len(data) >= 8 and data[:8] == _PNG_MAGIC:
-        pass
-    elif len(data) >= 3 and data[:3] == _JPEG_MAGIC:
-        pass
-    else:
+    if not is_compressed_image(data, height, width, encoding):
         return None
     img_array = np.frombuffer(data, dtype=np.uint8)
     img = cv2.imdecode(img_array, cv2.IMREAD_UNCHANGED)
@@ -409,7 +427,7 @@ def reshape_raw_image(
         )
     dtype, channels = _ROS_IMAGE_DTYPE[encoding]
 
-    decoded = _maybe_decode_compressed_image_bytes(data, encoding)
+    decoded = _maybe_decode_compressed_image_bytes(data, height, width, encoding)
     if decoded is not None:
         if decoded.dtype != np.dtype(dtype):
             decoded = decoded.astype(dtype, copy=False)
