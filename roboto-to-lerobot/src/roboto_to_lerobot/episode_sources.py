@@ -27,6 +27,8 @@ can also lack aggregate time bounds; see :func:`_session_window`).
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Literal, NamedTuple
 
@@ -43,6 +45,7 @@ from .logger import logger
 from .subtasks import SubtaskWindow, session_subtask_windows
 
 SourceType = Literal["event", "session"]
+_LOOKUP_THREADS = 16
 
 
 @dataclass(frozen=True)
@@ -63,6 +66,12 @@ class EpisodeSource:
     end_time: int
     metadata: dict[str, Any] = field(default_factory=dict)
     subtask_windows: tuple[SubtaskWindow, ...] = ()
+    # Empty unless the contract's ``labels.task.from`` names a custom field
+    # of this kind of source. A record hydrated with its collection carries
+    # no custom fields, so such a source's record is read again by id, which
+    # gives a key for every custom field the organization defines for that
+    # kind of record, set to ``None`` where the record has no value.
+    custom_fields: dict[str, Any] = field(default_factory=dict)
 
     @property
     def event_id(self) -> str:
@@ -136,21 +145,28 @@ def _hydrated_resources(
     return hydrated
 
 
+def _read_by_id[T](from_id: Callable[[str], T], ids: list[str]) -> list[T]:
+    """Read the record of each of ``ids`` with ``from_id``, in parallel, in the order of ``ids``."""
+    with ThreadPoolExecutor(max_workers=_LOOKUP_THREADS) as pool:
+        return list(pool.map(from_id, ids))
+
+
 def _resolve_event_sources(
     collection: roboto.Collection,
     contract: Contract,
 ) -> ResolvedSources:
-    events = sorted(
-        (
-            roboto.Event(
-                roboto.EventRecord.model_validate(r) if isinstance(r, dict) else r,
-            )
-            for r in _hydrated_resources(
-                collection, roboto.CollectionResourceType.Event, "event",
-            )
-        ),
-        key=lambda e: e.start_time,
-    )
+    events = [
+        roboto.Event(
+            roboto.EventRecord.model_validate(r) if isinstance(r, dict) else r,
+        )
+        for r in _hydrated_resources(
+            collection, roboto.CollectionResourceType.Event, "event",
+        )
+    ]
+    reads_custom_fields = contract.labels.task.reads("episode_custom_field")
+    if reads_custom_fields:
+        events = _read_by_id(roboto.Event.from_id, [e.event_id for e in events])
+    events.sort(key=lambda e: e.start_time)
     logger.info(
         "Loaded %d events from collection %s (version %d)",
         len(events), collection.collection_id, collection.record.version,
@@ -176,6 +192,7 @@ def _resolve_event_sources(
             start_time=int(event.start_time),
             end_time=int(event.end_time),
             metadata=dict(event.metadata or {}),
+            custom_fields=dict(event.custom_fields) if reads_custom_fields else {},
         ))
     if not sources:
         raise ValueError(
@@ -213,6 +230,9 @@ def _resolve_session_sources(
             collection, roboto.CollectionResourceType.Session, "session",
         )
     ]
+    reads_custom_fields = contract.labels.task.reads("session_custom_field")
+    if reads_custom_fields:
+        sessions = _read_by_id(roboto.Session.from_id, [s.session_id for s in sessions])
     logger.info(
         "Loaded %d sessions from collection %s (version %d)",
         len(sessions), collection.collection_id, collection.record.version,
@@ -256,6 +276,7 @@ def _resolve_session_sources(
             start_time=start_time,
             end_time=end_time,
             metadata=dict(session.metadata or {}),
+            custom_fields=dict(session.custom_fields) if reads_custom_fields else {},
             subtask_windows=session_subtask_windows(session, session_files),
         ))
     if not sources:

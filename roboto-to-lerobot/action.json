@@ -29,11 +29,6 @@
             "required": false
         },
         {
-            "name": "subtask_events",
-            "description": "Which events on a session become its episode's sub-tasks, by event name or tag: comma-separated glob patterns on the event name, or on its tags when written 'tag:<glob>', where a leading '!' excludes. A tag pattern matches an event that has any tag matching the glob. An event is used when it matches one of the patterns without '!' (or when there are none) and none of the patterns with '!'. For example 'grasp*,lift' uses only those events, '!qa/*' uses every event except those under 'qa/', 'tag:subtask' uses the events tagged 'subtask', and 'grasp*,!tag:qa' uses the 'grasp*' events not tagged 'qa'. Unset, every event becomes a sub-task. Applies to collections of sessions on roboto-to-lerobot-v3_0.",
-            "required": false
-        },
-        {
             "name": "contract",
             "description": "Path, in the org's assets, of the contract YAML that defines which Roboto topics to read and how they map to LeRobot state, action, and video features, for example 'lerobot-contracts/my_robot.yaml' — see https://docs.roboto.ai/reference/roboto-to-lerobot-contract.html for the contract schema. The run fails before converting if no file is at that path. Every export archives the contract's bytes and records its path and sha256.",
             "required": true

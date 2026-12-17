@@ -25,7 +25,11 @@ import pytest
 from roboto_to_lerobot.contract_utils import (
     Contract,
     DataCollection,
+    TaskLabelSource,
+    TaskLabelSpec,
     TaskSpec,
+    load_contract,
+    record_task_label,
     resolve_task_label,
 )
 from roboto_to_lerobot.lerobot import generate_frames
@@ -269,3 +273,129 @@ def test_resolved_task_label_reaches_generated_frames():
     assert len(frames) == 2
     for f in frames:
         assert f["task"] == "pick up the block"
+
+
+# ---------------------------------------------------------------------------
+# ``labels``: which sources give an episode its task label, and which
+# settings load_contract refuses.
+# ---------------------------------------------------------------------------
+
+_FIELD_THEN_METADATA = TaskLabelSpec(sources=(
+    TaskLabelSource("session_custom_field", "instruction"),
+    TaskLabelSource("session_metadata", "task"),
+))
+
+
+@pytest.mark.parametrize(
+    ("source_type", "custom_fields", "metadata", "expected"),
+    [
+        ("session", {"instruction": "wipe the table"}, {"task": "stack the cups"}, "wipe the table"),
+        ("session", {"instruction": None}, {"task": "stack the cups"}, "stack the cups"),
+        ("session", {"instruction": "  "}, {}, None),
+        # A ``session_*`` source reads sessions only, so it gives an event episode nothing.
+        ("event", {"instruction": "wipe the table"}, {"task": "stack the cups"}, None),
+    ],
+    ids=["field-set", "field-unset", "field-blank-and-no-metadata", "event-episode"],
+)
+def test_first_source_of_the_contract_with_a_value_labels_the_episode(
+    source_type, custom_fields, metadata, expected,
+):
+    # Act
+    label = record_task_label(
+        _FIELD_THEN_METADATA, source_type=source_type, source_id="se_1",
+        metadata=metadata, custom_fields=custom_fields,
+    )
+
+    # Assert
+    assert label == expected
+
+
+@pytest.mark.parametrize(
+    ("custom_fields", "message"),
+    [
+        ({"site": "lab"}, "has no such field"),
+        ({"instruction": 3.0}, "String or Enum"),
+    ],
+    ids=["field-not-defined", "field-not-text"],
+)
+@pytest.mark.parametrize(
+    "sources",
+    [_FIELD_THEN_METADATA.sources, _FIELD_THEN_METADATA.sources[::-1]],
+    ids=["field-first", "field-after-a-source-that-labels"],
+)
+def test_custom_field_that_cannot_hold_a_label_is_refused(custom_fields, message, sources):
+    """A misnamed or non-text field is refused even when a source before it labels the session."""
+    # Act / Assert
+    with pytest.raises(ValueError, match=message):
+        record_task_label(
+            TaskLabelSpec(sources=sources), source_type="session", source_id="se_1",
+            metadata={"task": "stack the cups"}, custom_fields=custom_fields,
+        )
+
+
+def test_task_stream_is_not_read_when_the_contract_leaves_task_topic_out(tmp_path):
+    # Arrange
+    contract = _load(
+        tmp_path,
+        "tasks:\n- {key: task, topic: /task, type: std_msgs/msg/String}\n"
+        "labels: {task: {from: ['episode_metadata:task'], fallback: unlabelled}}\n",
+    )
+    topic = FakeTopic(topic_id="tp", df=_string_msg_df([500], ["pick up the block"]))
+
+    # Act
+    label = resolve_task_label(
+        contract=contract, episode_data=_dc_with_tasks(contract, {"/task": [topic]}),
+        start_time_ns=0, end_time_ns=1000, metadata_task=None,
+    )
+
+    # Assert
+    assert label == "unlabelled"
+
+
+def _load(tmp_path, labels: str) -> Contract:
+    path = tmp_path / "contract.yaml"
+    path.write_text("name: c\nversion: 1\nfps: 30\nobservations: []\nactions: []\n" + labels)
+    return load_contract(path)
+
+
+def test_contract_without_a_labels_block_takes_task_metadata_then_task_topic_then_default_and_no_subtasks(
+    tmp_path,
+):
+    # Act
+    labels = _load(tmp_path, "").labels
+
+    # Assert
+    assert labels.task.describe_sources() == "episode_metadata:task, session_metadata:task, task_topic"
+    assert labels.task.fallback == "default"
+    assert labels.subtask_events is None
+
+
+@pytest.mark.parametrize(
+    ("labels", "message"),
+    [
+        ("labels: {tasks: {}}", "does not support"),
+        ("labels: {task: {metadata_key: prompt}}", "does not support"),
+        ("labels: {task: {from: [task_topic, 'session_metadata:task']}}", "must be the last source"),
+        ("labels: {task: {from: ['dataset_metadata:task']}}", "unknown source"),
+        ("labels: {task: {from: [session_custom_field]}}", "unknown source"),
+        ("labels: {task: {from: []}}", "non-empty list"),
+        ("labels: {task: {fallback: null}}", "on_missing"),
+        ("labels: {task: {on_missing: error, fallback: unlabelled}}", "remove one"),
+        ("labels: {task: {on_missing: error, fallback: null}}", "remove one"),
+        ("labels: {task: {from: ['task_topic:', 'session_metadata:task']}}", "unknown source"),
+        ("labels: {task: {on_missing: skip}}", "'fallback' or 'error'"),
+        ("labels: {subtasks: {events: null, unknown_key: false}}", "does not support"),
+        ("labels: {subtasks: {events: [grasp]}}", "must be a string"),
+    ],
+    ids=[
+        "unknown-labels-key", "unknown-task-key", "task-topic-not-last", "unknown-source-kind",
+        "source-without-name", "empty-from", "null-fallback", "error-with-fallback",
+        "error-with-null-fallback", "task-topic-with-name", "unknown-on-missing",
+        "unknown-subtasks-key", "events-not-a-string",
+    ],
+)
+def test_labels_setting_the_action_cannot_honour_is_refused_at_load(tmp_path, labels, message):
+    """An ignored setting would label the dataset differently from what the contract says."""
+    # Act / Assert
+    with pytest.raises(ValueError, match=message):
+        _load(tmp_path, labels)

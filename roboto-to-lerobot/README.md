@@ -22,6 +22,11 @@ upload destination, or else into a new dataset (see [Output](#output)).
 > invocation has no upload destination: such an export now fills a new
 > dataset. To keep exporting into an existing dataset, set that dataset as
 > the invocation's upload destination (`--output-dataset-id`).
+>
+> The `subtask_events` parameter was removed. Set
+> [`labels.subtasks.events`](CONTRACT.md#labelssubtasks) in the contract to
+> the same value, and remove the parameter from invocations and triggers:
+> an export that still receives it fails before it converts anything.
 
 The Roboto docs also cover this action:
 [Convert Robot Data to a LeRobot Dataset](https://docs.roboto.ai/user-guides/convert-to-lerobot.html)
@@ -100,7 +105,6 @@ $ .venv/bin/roboto users whoami
 | `new_dataset_name` | no    | `LeRobot export of <collection name>` | Name of the new dataset the export fills when the invocation has no upload destination, at most 120 characters. Every export creates its own dataset, even when another dataset has the same name. Setting it to an empty or blank value, or together with an upload destination, fails the run before converting. See [Output](#output). |
 | `output_tags`   | no       | `lerobot,derived` | Comma-separated tags for the output dataset, applied once the converted files are uploaded, so a `dataset.tag_added` trigger sees the whole dataset. `lerobot` marks a dataset that holds a LeRobot dataset, and `derived` one produced from other data in Roboto rather than a source recording. A value replaces the default rather than adding to it; set it empty (`--parameter output_tags=`) to apply no tags. A tag the dataset already has is removed and added again so its trigger fires. Check which triggers in your org fire on a tag before using it. |
 | `output_custom_fields` | no | — | Comma-separated `name=value` pairs to set as custom fields of the output dataset, applied with `output_tags` once the converted files are uploaded, for example `robot=arm_v2,site=lab_a`. Each entry splits at its first `=`, and whitespace around names and values is dropped, so a value may contain `=` but not a comma; an entry without a name or a value fails the run before converting. Values are sent as text, so they suit String, Enum and Timestamp fields. A field your org has not defined for datasets, or a value it rejects, is logged as a warning, which the default log level hides (pass `--log-level warning` or `info`), and the export still succeeds. |
-| `subtask_events` | no      | every event | Which events on a session become its episode's sub-tasks, by event name or tag: comma-separated glob patterns on the name, or on the tags when written `tag:<glob>`, where a leading `!` excludes. `grasp*,lift` uses only those events; `!qa/*` uses every event except those under `qa/`; `tag:subtask` uses the events tagged `subtask`; `grasp*,!tag:qa` uses the `grasp*` events not tagged `qa`. See [Session collections and sub-tasks](#session-collections-and-sub-tasks). |
 | `pool_size`     | no       | auto-sized | Worker processes that read and process events in parallel, per shard. Left unset it auto-sizes to `min(16, cpu_count / shard_count)` — on the default 16-vCPU compute with `shard_count=3` that is `5`. Any explicit value is used verbatim and is not capped. |
 | `encoder_threads` | no     | `2` (built in) | Level of parallelism given to the SVT-AV1 video encoder, per camera stream. Higher values encode each camera faster. The export waits for the encoder rather than dropping frames, so a low value costs time, not frames. Left unset it uses the built-in `2`. Only `roboto-to-lerobot-v3_0` acts on it; `roboto-to-lerobot-v2_1` (lerobot 0.3.3) accepts it and silently ignores it, having no equivalent knob. |
 | `video_crf` | no | `30` (lerobot default) | Video quality for every camera, as the SVT-AV1 constant rate factor: an integer from 1 to 63. Lower values keep more detail and make larger files. Only `roboto-to-lerobot-v3_0` accepts it; `roboto-to-lerobot-v2_1` fails the run if it is set. |
@@ -171,8 +175,8 @@ $ .venv/bin/roboto actions invoke-local --help
 
 The action name selects the variant — that is the only thing that does.
 `roboto actions invoke` passes its own log level to the action, and the
-default (`ERROR`) hides every line the action logs, including the id of the
-new dataset and the warning for a custom field that was not set. Pass
+default (`ERROR`) hides the action's info and warning lines, including the
+id of the new dataset and the warning for a custom field that was not set. Pass
 `--log-level info` to see them. Export into a new dataset:
 ```bash
 $ .venv/bin/roboto --log-level info actions invoke \
@@ -233,7 +237,9 @@ The new dataset's metadata holds one `lerobot` object. Its `export` records
 the export: `invocation_id`, `collection_id`, `collection_version`,
 `collection_resource_type`, `contract_name`, `contract_version`,
 `contract_sha256`, `contract_path` (the contract's path in the org's
-assets), `lerobot_version`, `total_episodes`, `total_frames`, `robot_type`,
+assets), `lerobot_version`, `total_episodes`, `total_frames`,
+`task_fallback_count` (the number of episodes labelled with the contract's
+fallback label; see [Labels](CONTRACT.md#labels)), `robot_type`,
 `had_dedup` and `dedup_groups` (whether, and in how many groups, duplicate
 copies of a topic were dropped; see `dedup` in the manifest), and `status`.
 Its `repo_id` is the LeRobot repo id:
@@ -300,15 +306,16 @@ from the session's own files only, which may span several datasets.
 Events on a session become that episode's **sub-tasks**, named after the
 event, in the `language_persistent` column that lerobot 0.6 and later read.
 The session's own events are used, or, in an org without session events, the
-events on its files. Every event is used unless `subtask_events` narrows
-them by name or tag. Frames no event covers get the sub-task `no_subtask`,
+events on its files. Every event is used unless the contract's
+[`labels.subtasks.events`](CONTRACT.md#labelssubtasks) narrows them by name
+or tag. Frames no event covers get the sub-task `no_subtask`,
 and `manifest.json` records every segment under `subtasks`. An episode leaves
 out the frames for which a stream has no data and numbers the rest without
 them. Its `episode_to_event` entry in the manifest lists the left-out frames
 under `dropped_frames`, each as its position before the drop: position `i`
 is the frame `i / fps` seconds after `start_time_ns`. Sub-tasks stay on the
 frames their events cover. Datasets whose sessions have no events that
-`subtask_events` selects are unchanged. Only `roboto-to-lerobot-v3_0` writes
+`labels.subtasks.events` selects are unchanged. Only `roboto-to-lerobot-v3_0` writes
 sub-tasks: lerobot 0.3.3 has no column for them, so `roboto-to-lerobot-v2_1`
 logs a warning and writes none.
 
@@ -335,10 +342,10 @@ convert it to Lance:
   collection and its version, the contract (name, version, sha256), the
   lerobot version, the recipe hash, the `robot_type` and its
   `robot_type_source` (`device_type`, `contract` or `unknown`; see
-  **Robot type** under [Output](#output)), and lists each episode's event id or
-  session id (the other is null), source dataset id, start and end time in
-  nanoseconds, and whether it came from the episode cache (with its
-  `episode_key` when the cache was on).
+  **Robot type** under [Output](#output)), the `task_fallback_count`, and
+  lists each episode's event id or session id (the other is null), source
+  dataset id, start and end time in nanoseconds, and whether it came from
+  the episode cache (with its `episode_key` when the cache was on).
 - In a `roboto-to-lerobot-v3_0` dataset, the episode metadata also has the
   columns `roboto/event_id`, `roboto/session_id`, `roboto/source_dataset_id`,
   `roboto/start_time_ns`, `roboto/end_time_ns`, `roboto/cache_hit` and

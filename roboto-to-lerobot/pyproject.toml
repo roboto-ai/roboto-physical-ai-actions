@@ -16,7 +16,7 @@ dependencies = [
     # ``dataset_id`` and the wall-clock window / ``unix_epoch_offset_ns``
     # fields. >= 0.63.0 for ``Session.list_events``, which sub-tasks are read
     # from.
-    "roboto[video] >= 0.63.0",
+    "roboto[video] >= 0.70.0",
     # The SDK reads a topic Roboto stores as Parquet (a derived topic, for
     # one) over HTTP with fsspec's HTTP filesystem, which needs aiohttp. Its
     # [analytics] extra declares this, but also pulls in stumpy and numba,
