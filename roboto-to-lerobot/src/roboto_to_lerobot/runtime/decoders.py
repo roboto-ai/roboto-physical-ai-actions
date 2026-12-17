@@ -37,7 +37,9 @@ import numpy as np
 from ..extract import (
     DEPTH_ENCODINGS,
     decompress_image,
+    is_compressed_image,
     reshape_raw_image,
+    ros_time_to_nanoseconds,
 )
 from ..video import COMPRESSED_VIDEO_SCHEMAS
 from .converters import register_decoder
@@ -113,7 +115,7 @@ del _video_schema
 
 
 # -----------------------------------------------------------------------------
-# TEMP: Roboto-SDK-workaround magic bytes.
+# TEMP: Roboto-SDK workaround for depth previews.
 #
 # roboto.Topic.get_data* currently returns a downsampled 8-bit JPEG preview
 # for sensor_msgs/msg/Image topics (visualization asset substitution). When
@@ -129,15 +131,6 @@ del _video_schema
 # today. The depth_to_uint8_rgb pipeline is kept intact so that the day the
 # SDK serves real 16-bit depth, only this TEMP block needs to be removed.
 # -----------------------------------------------------------------------------
-_TEMP_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-_TEMP_JPEG_MAGIC = b"\xff\xd8\xff"
-
-
-def _TEMP_looks_like_compressed_image(data: bytes) -> bool:
-    return (
-        (len(data) >= 8 and data[:8] == _TEMP_PNG_MAGIC)
-        or (len(data) >= 3 and data[:3] == _TEMP_JPEG_MAGIC)
-    )
 
 
 @register_decoder("sensor_msgs/msg/Image", dtype="video")
@@ -155,7 +148,7 @@ def _dec_raw_image(msg: Any, spec: ObservationSpec) -> np.ndarray:
 
     # ------------------- TEMP SDK workaround (depth only) --------------------
     # Remove this block when roboto Topic.get_data* can serve original bytes.
-    if encoding in DEPTH_ENCODINGS and _TEMP_looks_like_compressed_image(data):
+    if encoding in DEPTH_ENCODINGS and is_compressed_image(data):
         # SDK handed us a JPEG/PNG preview instead of raw depth; fall back to
         # the same path as CompressedImage — no depth math, just a color frame
         # that the downstream resize step will handle.
@@ -193,6 +186,11 @@ def _dec_raw_image(msg: Any, spec: ObservationSpec) -> np.ndarray:
 # =============================================================================
 
 
+def _float64_array(values: Any) -> np.ndarray:
+    """Return an array field's values as float64, and a missing field as an empty array."""
+    return np.asarray([] if values is None else values, dtype=np.float64)
+
+
 @register_decoder("sensor_msgs/msg/JointState", dtype="float64", positional=True)
 def _dec_joint_state(msg: Any, spec: ObservationSpec | ActionSpec) -> np.ndarray:
     """Decode sensor_msgs/JointState.
@@ -219,9 +217,7 @@ def _dec_joint_state(msg: Any, spec: ObservationSpec | ActionSpec) -> np.ndarray
         position_list = msg.position
 
     if not selector_names:
-        if position_list:
-            return np.asarray(position_list, dtype=np.float64)
-        return np.array([], dtype=np.float64)
+        return _float64_array(position_list)
 
     name_to_idx = {name: i for i, name in enumerate(name_list)}
     out = []
@@ -287,18 +283,18 @@ def _dec_joint_trajectory(msg: Any, spec: ActionSpec) -> dict:
     # Access header timestamp from flattened columns
     if 'header.stamp.sec' in msg.index:
         # Roboto's flattened format
-        base_ns = int(msg['header.stamp.sec'] * 1_000_000_000 + msg['header.stamp.nanosec'])
+        base_ns = ros_time_to_nanoseconds(msg['header.stamp.sec'], msg['header.stamp.nanosec'])
         joint_names = msg['joint_names']
         points = msg['points']
     elif hasattr(msg, 'header'):
         # ROS message object format (for future compatibility)
-        base_ns = int(msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec)
+        base_ns = ros_time_to_nanoseconds(msg.header.stamp.sec, msg.header.stamp.nanosec)
         joint_names = msg.joint_names
         points = msg.points
     else:
         raise ValueError(f"Unexpected message format. Available keys: {list(msg.index)}")
 
-    if not points:
+    if points is None or len(points) == 0:
         return {
             'timestamps': [],
             'values': [],
@@ -327,12 +323,12 @@ def _dec_joint_trajectory(msg: Any, spec: ActionSpec) -> dict:
         # Access time_from_start and positions
         if hasattr(point, 'time_from_start'):
             # Object with attributes
-            offset_ns = int(point.time_from_start.sec * 1_000_000_000 + point.time_from_start.nanosec)
+            offset_ns = ros_time_to_nanoseconds(point.time_from_start.sec, point.time_from_start.nanosec)
             positions = point.positions
         elif isinstance(point, dict):
             # Dict format (fallback)
             time_from_start = point['time_from_start']
-            offset_ns = int(time_from_start['sec'] * 1_000_000_000 + time_from_start['nanosec'])
+            offset_ns = ros_time_to_nanoseconds(time_from_start['sec'], time_from_start['nanosec'])
             positions = point['positions']
         else:
             raise ValueError(f"Unexpected point format: {type(point)}")
@@ -371,10 +367,12 @@ def _dec_multidof_command(msg: Any, spec: ObservationSpec) -> np.ndarray:
     """
     selector_names = (spec.selector or {}).get("names", [])
 
+    # Not msg.values: on a pandas Series that is the whole row.
+    values = _dot_get(msg, "values")
+    values_dot = _dot_get(msg, "values_dot")
+
     if not selector_names:
-        values = np.asarray(msg.values, dtype=np.float64) if msg.values else np.array([], dtype=np.float64)
-        values_dot = np.asarray(msg.values_dot, dtype=np.float64) if msg.values_dot else np.array([], dtype=np.float64)
-        return np.concatenate([values, values_dot])
+        return np.concatenate([_float64_array(values), _float64_array(values_dot)])
 
     dof_index = {name: i for i, name in enumerate(msg.dof_names)}
     out = []
@@ -382,13 +380,13 @@ def _dec_multidof_command(msg: Any, spec: ObservationSpec) -> np.ndarray:
     for selector in selector_names:
         if selector.startswith("values_dot."):
             dof_name = selector[11:]
-            arr = msg.values_dot
+            arr = values_dot
         elif selector.startswith("values."):
             dof_name = selector[7:]
-            arr = msg.values
+            arr = values
         else:
             dof_name = selector
-            arr = msg.values
+            arr = values
 
         if dof_name not in dof_index:
             raise ValueError(
