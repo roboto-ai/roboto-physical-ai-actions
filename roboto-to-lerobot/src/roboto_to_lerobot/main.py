@@ -37,9 +37,11 @@ from .contract_utils import (
     _TOPIC_FETCH_THREADS,
     Contract,
     DataCollection,
+    MissingTaskLabelError,
     _compute_buffer_ns,
     fps_to_time_step_ns,
     load_contract,
+    record_task_label,
     resolve_task_label,
 )
 from .episode_cache import (
@@ -50,7 +52,11 @@ from .episode_cache import (
     episode_summary,
     recipe_hash,
 )
-from .episode_sources import annotate_manifest_entry, resolve_episode_sources
+from .episode_sources import (
+    EpisodeSource,
+    annotate_manifest_entry,
+    resolve_episode_sources,
+)
 from .event_worker import (
     EventTask,
     WorkerEpisode,
@@ -605,6 +611,39 @@ def _infrastructure_failure(
     )
 
 
+def _record_task_labels(sources: list[EpisodeSource], contract: Contract) -> list[str | None]:
+    """Return the task label each source's own record gives, or ``None`` where it gives none.
+
+    See :func:`record_task_label` for which metadata keys and custom fields
+    are read.
+
+    Raises:
+        MissingTaskLabelError: The contract sets ``labels.task.on_missing:
+            error``, no task topic can label an episode later, and a source
+            has no label. The run fails before anything is fetched or
+            encoded, and the message names up to ten such sources.
+        ValueError: A custom field source is not defined on a record, or
+            its value is not text (see :func:`record_task_label`).
+    """
+    spec = contract.labels.task
+    labels = [
+        record_task_label(
+            spec, source_type=s.source_type, source_id=s.source_id,
+            metadata=s.metadata, custom_fields=s.custom_fields,
+        )
+        for s in sources
+    ]
+    if spec.fallback is None and not contract.tasks:
+        unlabelled = [s.source_id for s, label in zip(sources, labels, strict=True) if label is None]
+        if unlabelled:
+            shown = ", ".join(unlabelled[:10]) + (", ..." if len(unlabelled) > 10 else "")
+            raise MissingTaskLabelError(
+                f"{len(unlabelled)} of {len(sources)} episode(s) have no task label from labels.task.from "
+                f"({spec.describe_sources()}), and labels.task.on_missing is 'error': {shown}"
+            )
+    return labels
+
+
 def _preload_episode(
     *,
     contract,
@@ -625,6 +664,9 @@ def _preload_episode(
     A failure is logged and not recorded as a skip: the caller then submits
     the event to the pool like every other event, and what the pool does with
     it (saves it, skips it, or fails the run) is what the manifest reports.
+    The exception is an event without the task label its contract requires
+    (``MissingTaskLabelError``), which fails the run here as it would in the
+    pool.
     """
     try:
         task = resolve_task_label(
@@ -638,6 +680,10 @@ def _preload_episode(
         frames = list(generate_frames(
             contract, episode_data, ref_ts, task=task, dropped_frames=dropped_frames, defer_image_decode=True,
         ))
+    except MissingTaskLabelError as exc:
+        raise MissingTaskLabelError(
+            f"Event event_idx={event_idx} (event_id={getattr(event, 'event_id', None)}) has {exc}."
+        ) from exc
     except Exception:
         logger.warning(
             "Could not build the first event (event_id=%s) in the main process; converting it in the pool instead.",
@@ -787,9 +833,10 @@ def _run_pool_drain(
     is one of ``_INFRASTRUCTURE_ERRORS``: then the drain raises the
     ``RuntimeError`` from :func:`_infrastructure_failure`, which names the
     event. A pool that is already broken when the next task is submitted
-    fails the run the same way, naming that task's event. A failure to
-    write an event's episode is recorded as a skip too, unless the writer
-    raises :class:`EpisodeWriteError`, which fails the run.
+    fails the run the same way, naming that task's event. So does an event
+    without the task label its contract requires (``MissingTaskLabelError``).
+    A failure to write an event's episode is recorded as a skip too, unless
+    the writer raises :class:`EpisodeWriteError`, which fails the run.
 
     ``on_episode_saved``, if given, is called with an event's
     ``drain_order`` entry right after its episode is saved. An exception it
@@ -914,6 +961,13 @@ def _run_pool_drain(
                 episode = submitted.pop(event_idx).result()
             except _INFRASTRUCTURE_ERRORS as exc:
                 raise _infrastructure_failure(exc, meta, shard_idx) from exc
+            except MissingTaskLabelError as exc:
+                # The contract asked for every episode to be labelled, so
+                # this fails the run where other bad data skips the event.
+                raise MissingTaskLabelError(
+                    f"[{_shard_tag(shard_idx)}] Event event_idx={meta.get('event_idx')} "
+                    f"(event_id={meta.get('event_id')}) has {exc}."
+                ) from exc
             except Exception as exc:
                 _record_skip(
                     accumulator=accumulator, meta=meta, exc=exc, stage="worker",
@@ -2068,14 +2122,22 @@ def _convert_collection(context: roboto.InvocationContext, spool_dir: Path) -> N
     if not collection_id:
         raise ValueError("collection_id must be a non-empty string")
 
+    # An invocation or trigger written for an earlier release may still pass
+    # the removed ``subtask_events`` parameter. Ignoring it would label rows
+    # with every event where it used to narrow them, so refuse it instead.
+    if context.get_optional_parameter("subtask_events"):
+        raise ValueError(
+            "The subtask_events parameter was removed. Set labels.subtasks.events in the contract to the "
+            "same value, and remove the parameter from the invocation or trigger."
+        )
     output_format = _resolve_output_format(context.get_optional_parameter("output_format"))
     video_encoding = LeRobotWriter.resolve_video_encoding(_parse_video_overrides(context))
     logger.info("Video encoder settings: %s", video_encoding or "fixed by lerobot")
-    subtask_events = parse_event_patterns(context.get_optional_parameter("subtask_events"))
     # Set but empty, ``output_tags`` applies no tags.
     output_tags = parse_tags(context.get_optional_parameter("output_tags", DEFAULT_OUTPUT_TAGS))
     output_custom_fields = parse_custom_fields(context.get_optional_parameter("output_custom_fields"))
     contract, contract_asset_path, contract_sha256, contract_local_path = _load_contract_from_assets(context)
+    subtask_events = parse_event_patterns(contract.labels.subtask_events)
     episode_cache = _open_episode_cache(context)
 
     fps = int(contract.fps)
@@ -2096,6 +2158,7 @@ def _convert_collection(context: roboto.InvocationContext, spool_dir: Path) -> N
     # its topics are read from. ``prepared`` is keyed by each source's
     # ``scope_key`` (dataset id for events, session id for sessions).
     sources, prepared = resolve_episode_sources(collection, contract)
+    record_task_labels = _record_task_labels(sources, contract)
     robot_type = resolve_robot_type(sources, contract.robot_type, context.org_id)
     dedup_by_dataset: dict[str, list[dict]] = {
         key: scope.dedup_groups for key, scope in prepared.items() if scope.dedup_groups
@@ -2147,18 +2210,16 @@ def _convert_collection(context: roboto.InvocationContext, spool_dir: Path) -> N
     # Index every source in chronological order; the index becomes the
     # ``event_idx`` we ship to the pool and drain by below.
     #
-    # ``task_label`` here is the *raw* event metadata task only (``None``
-    # when absent/empty) — final resolution against the contract's
+    # ``task_label`` here is only the label the source's own record gives
+    # (``None`` when it gives none) — final resolution against the contract's
     # ``tasks:`` stream (which needs the per-episode ``DataCollection``,
     # not yet built at this point) happens later via
     # ``resolve_task_label``, in ``_worker_build_episode`` for pool tasks
     # and inline for the preloaded episode below.
     matched: list[tuple[int, str, str | None, int]] = []  # (event_idx, src_ds_id, task_label, num_frames)
     matched_events: list = []
-    for event in sources:
+    for event, task_label in zip(sources, record_task_labels, strict=True):
         src_ds_id = event.scope_key
-        raw_task_meta = (event.metadata or {}).get("task")
-        task_label = str(raw_task_meta) if raw_task_meta else None
         num_frames = int((event.end_time - event.start_time) / time_step_ns) + 1
         event_idx = len(matched)
         matched.append((event_idx, src_ds_id, task_label, num_frames))
@@ -2495,6 +2556,22 @@ def _convert_collection(context: roboto.InvocationContext, spool_dir: Path) -> N
     subtasks_summary = apply_session_subtasks(
         dataset_root, sources, episode_to_event, contract.fps, event_patterns=subtask_events,
     )
+    # Count the episodes whose label equals the fallback, whatever gave it:
+    # an episode whose record or task topic says ``default`` trains the same
+    # as one that no source labelled. When every episode has the fallback,
+    # the dataset trains as one unnamed task, so unless the contract sets
+    # ``fallback`` or ``on_missing``, log it at ERROR, which the default log
+    # level shows.
+    task_labels = contract.labels.task
+    task_fallback_count = sum(e["task"] == task_labels.fallback for e in episode_to_event)
+    if task_fallback_count and not task_labels.fallback_declared:
+        logger.error(
+            "%d of %d episode(s) are labelled %r, the label given to an episode that gets no label from %s. The export "
+            "continues. To label them, name the metadata key or custom field that holds the task under "
+            "labels.task.from in the contract. To accept this label, set labels.task.fallback; to fail such "
+            "an export, set labels.task.on_missing to 'error'.",
+            task_fallback_count, len(episode_to_event), task_labels.fallback, task_labels.describe_sources(),
+        )
 
     # Archive the contract bytes so the run survives later edits to the source.
     records_dir = destination.records_dir(subfolder)
@@ -2517,6 +2594,7 @@ def _convert_collection(context: roboto.InvocationContext, spool_dir: Path) -> N
             "recipe_hash": recipe,
             "robot_type": robot_type.name,
             "robot_type_source": robot_type.source,
+            "task_fallback_count": task_fallback_count,
         },
         episodes=episode_to_event,
     )
@@ -2566,6 +2644,7 @@ def _convert_collection(context: roboto.InvocationContext, spool_dir: Path) -> N
         "episodes_per_dataset": dict(per_dataset_counts),
         "episode_to_event": episode_to_event,
         "subtasks": subtasks_summary,
+        "task_fallback_count": task_fallback_count,
         "total_episodes": total_episodes,
         "total_frames": total_frames,
         "robot_type": robot_type.name,
@@ -2600,6 +2679,7 @@ def _convert_collection(context: roboto.InvocationContext, spool_dir: Path) -> N
         **provenance,
         "total_episodes": total_episodes,
         "total_frames": total_frames,
+        "task_fallback_count": task_fallback_count,
         "robot_type": robot_type.name,
         "had_dedup": bool(dedup_records),
         "dedup_groups": len(dedup_records),

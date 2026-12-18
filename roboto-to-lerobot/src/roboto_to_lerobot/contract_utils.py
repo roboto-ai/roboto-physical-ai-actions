@@ -484,6 +484,80 @@ class TaskSpec:
     type: str
 
 
+class MissingTaskLabelError(ValueError):
+    """An episode has no task label and the contract sets ``labels.task.on_missing: error``.
+
+    It fails the run, where an episode with unreadable data is skipped:
+    the contract asked for every episode to be labelled.
+    """
+
+
+TASK_TOPIC_SOURCE = "task_topic"
+_TASK_LABEL_SOURCE_KINDS = (
+    "episode_metadata", "session_metadata", "episode_custom_field", "session_custom_field",
+)
+
+
+class TaskLabelSource(NamedTuple):
+    """One entry of ``labels.task.from`` that reads a record: ``<kind>:<name>``.
+
+    ``name`` is the metadata key or the custom field name. An ``episode_*``
+    kind reads the event of an event episode, a ``session_*`` kind the
+    session of a session episode; each gives nothing for the other kind of
+    episode.
+    """
+
+    kind: str
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class TaskLabelSpec:
+    """Where an episode's LeRobot ``task`` comes from: the contract's ``labels.task`` block.
+
+    ``sources`` are tried in order and the first that gives a value wins.
+    ``task_topic`` says whether the contract's ``tasks:`` stream is read
+    after them. ``fallback`` is the label of an episode none of them
+    labels, or ``None`` when such an episode fails the run
+    (``on_missing: error``). ``fallback_declared`` is whether the contract
+    wrote ``fallback`` or ``on_missing`` itself.
+
+    The defaults are what a contract without a ``labels`` block gets.
+    """
+
+    sources: tuple[TaskLabelSource, ...] = (
+        TaskLabelSource("episode_metadata", "task"),
+        TaskLabelSource("session_metadata", "task"),
+    )
+    task_topic: bool = True
+    fallback: str | None = "default"
+    fallback_declared: bool = False
+
+    def reads(self, kind: str) -> bool:
+        """Whether any source is of ``kind``."""
+        return any(source.kind == kind for source in self.sources)
+
+    def describe_sources(self) -> str:
+        """The sources as the contract spells them, for messages."""
+        spelled = [f"{source.kind}:{source.name}" for source in self.sources]
+        if self.task_topic:
+            spelled.append(TASK_TOPIC_SOURCE)
+        return ", ".join(spelled)
+
+
+@dataclass(frozen=True, slots=True)
+class LabelsSpec:
+    """The contract's ``labels`` block.
+
+    ``subtask_events`` is ``labels.subtasks.events``, which
+    ``subtasks.parse_event_patterns`` reads, or ``None`` when the contract
+    does not set it.
+    """
+
+    task: TaskLabelSpec = TaskLabelSpec()
+    subtask_events: str | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class Contract:
     """Top-level contract describing a policy's ROS 2 I/O surface."""
@@ -497,6 +571,7 @@ class Contract:
     tasks: list[TaskSpec]
     robot_type: str | None = None
     action_lead_steps: int = 0
+    labels: LabelsSpec = LabelsSpec()
 
     @property
     def all_topics(self) -> list[str]:
@@ -505,6 +580,15 @@ class Contract:
         act_topics = [a.topic for a in self.actions]
         video_topics = [v.topic for v in self.videos]
         return obs_topics + act_topics + video_topics
+
+    @property
+    def task_topics(self) -> set[str]:
+        """The topics of the ``tasks:`` stream.
+
+        Unlike :attr:`all_topics`, a recording may lack them: its episodes
+        then get their label from another source, or none.
+        """
+        return {t.topic for t in self.tasks}
 
     def get_lerobot_features(
         self,
@@ -770,7 +854,9 @@ def collect_topics_from_dataset(
 
     See :func:`collect_topics_from_files` for chunking, dedup, and errors.
     """
-    contract_file_ids = {t.file_id for t in dataset.get_topics(include=sorted(set(contract.all_topics)))}
+    contract_file_ids = {
+        t.file_id for t in dataset.get_topics(include=sorted(set(contract.all_topics) | contract.task_topics))
+    }
     return collect_topics_from_files(
         (f for f in dataset.list_files() if f.file_id in contract_file_ids),
         contract,
@@ -811,13 +897,15 @@ def collect_topics_from_files(
             file), for manifest reporting.
 
     Raises:
-        ValueError: If a required topic from the contract is not found in any
-            file, or a topic does not carry what a nested image spec declares
+        ValueError: If a topic of the contract's observations, actions or
+            videos is not found in any file (a task topic may be absent),
+            or a topic does not carry what a nested image spec declares
             (see :func:`_check_nested_images`).
     """
     from .logger import logger
 
     contract_topics = set(contract.all_topics)
+    wanted_topics = contract_topics | contract.task_topics
     # name -> list of (topic, file_relative_path); the path is only needed for
     # manifest reporting so we keep it alongside the Topic.
     raw: dict[str, list[tuple[roboto.Topic, str]]] = {}
@@ -826,7 +914,7 @@ def collect_topics_from_files(
     for file in files:
         files_scanned += 1
         for topic in file.get_topics():
-            if topic.name in contract_topics:
+            if topic.name in wanted_topics:
                 raw.setdefault(topic.name, []).append((topic, file.relative_path))
                 # Per-(topic, file) finds are visible at DEBUG when a contract
                 # mismatch needs unpicking; the success-path summary log lives
@@ -1744,19 +1832,21 @@ def resolve_task_label(
 
     Precedence (highest first):
 
-    1. ``metadata_task`` — the Roboto event's own ``task`` metadata field.
-       When present and non-empty this always wins; it is an explicit
-       per-episode annotation and the contract's ``tasks:`` stream is not
-       consulted at all.
+    1. ``metadata_task`` — the label the episode's own record gives
+       (:func:`record_task_label`): by default the ``task`` metadata of
+       the event or session. When present and non-empty this always wins;
+       it is an explicit per-episode annotation and the contract's
+       ``tasks:`` stream is not consulted at all.
     2. The contract's ``tasks:`` stream, when ``metadata_task`` is absent
-       (``None``/empty): the payload of the *first* ``std_msgs/msg/String``
-       message from the *first* declared task spec whose timestamp falls
-       within ``[start_time_ns, end_time_ns]`` (the episode's own window,
-       not the buffered fetch window). If the contract declares more than
-       one task spec, only the first is consulted and a warning names the
-       ignored ones.
-    3. ``"default"``, when neither of the above yields a value (no
-       ``metadata_task``, no ``tasks:`` block, or no in-window message).
+       (``None``/empty) and ``labels.task.from`` ends with ``task_topic``,
+       as it does by default: the payload of the *first*
+       ``std_msgs/msg/String`` message from the *first* declared task spec
+       whose timestamp falls within ``[start_time_ns, end_time_ns]`` (the
+       episode's own window, not the buffered fetch window). If the
+       contract declares more than one task spec, only the first is
+       consulted and a warning names the ignored ones.
+    3. ``labels.task.fallback``, by default ``"default"``, when neither of
+       the above yields a value.
 
     Args:
         contract: The (already role-resolved) contract for this episode's
@@ -1766,17 +1856,20 @@ def resolve_task_label(
             by-window message rows for task spec ``key``.
         start_time_ns: Episode window start (unbuffered).
         end_time_ns: Episode window end (unbuffered).
-        metadata_task: The Roboto event's ``task`` metadata value, if any.
+        metadata_task: The label from the episode's record, if any.
 
     Raises:
         ValueError: The first in-window task message decodes to a
             non-string value.
+        MissingTaskLabelError: Nothing yields a value and the contract
+            sets ``labels.task.on_missing: error``.
     """
     from .logger import logger
 
     if metadata_task:
         return str(metadata_task)
 
+    labels = contract.labels.task
     if contract.tasks:
         if len(contract.tasks) > 1:
             logger.warning(
@@ -1805,7 +1898,12 @@ def resolve_task_label(
                     )
                 return decoded
 
-    return "default"
+    if labels.fallback is None:
+        raise MissingTaskLabelError(
+            f"no task label from any source of labels.task.from ({labels.describe_sources()}), "
+            "and labels.task.on_missing is 'error'"
+        )
+    return labels.fallback
 
 
 def _auto_bounded_tolerance_ms(fps: float) -> float:
@@ -2089,6 +2187,147 @@ def _spec_origin(spec: Any) -> str:
     return f"topic={spec.topic!r}"
 
 
+def _labels_mapping(value: Any, where: str, allowed: tuple[str, ...]) -> dict[str, Any]:
+    """Return ``value`` as the mapping at ``where``, refusing keys outside ``allowed``."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} must be a mapping whose keys are among {list(allowed)}.")
+    unknown = sorted(set(value) - set(allowed), key=str)
+    if unknown:
+        raise ValueError(
+            f"{where} has key(s) {unknown} that this version of the action does not support; "
+            f"it supports {list(allowed)}."
+        )
+    return value
+
+
+def _parse_labels(block: Any) -> LabelsSpec:
+    """Parse the contract's ``labels`` block; an absent block gives the defaults.
+
+    Every key is checked, and a key or value this version does not support
+    is refused instead of ignored: an ignored label setting would produce a
+    dataset labelled differently from what the contract says.
+    """
+    if block is None:
+        return LabelsSpec()
+    block = _labels_mapping(block, "labels", ("task", "subtasks"))
+
+    task_spec = TaskLabelSpec()
+    if block.get("task") is not None:
+        task = _labels_mapping(block["task"], "labels.task", ("from", "on_missing", "fallback"))
+        sources, task_topic = task_spec.sources, task_spec.task_topic
+        if "from" in task:
+            sources, task_topic = _parse_task_label_sources(task["from"])
+
+        on_missing = task.get("on_missing", "fallback")
+        if on_missing not in ("fallback", "error"):
+            raise ValueError(f"labels.task.on_missing must be 'fallback' or 'error', got {on_missing!r}.")
+        if on_missing == "error" and "fallback" in task:
+            raise ValueError(
+                "labels.task sets both on_missing: error and fallback; with on_missing: error no "
+                "episode gets the fallback, so remove one of them."
+            )
+        fallback = task.get("fallback", task_spec.fallback)
+        if not isinstance(fallback, str) or not fallback.strip():
+            raise ValueError(
+                f"labels.task.fallback must be a non-empty string, got {fallback!r}. "
+                "To fail the export when an episode has no task label, set labels.task.on_missing to 'error'."
+            )
+        task_spec = TaskLabelSpec(
+            sources=sources,
+            task_topic=task_topic,
+            fallback=None if on_missing == "error" else fallback,
+            fallback_declared="fallback" in task or "on_missing" in task,
+        )
+
+    subtask_events = None
+    if block.get("subtasks") is not None:
+        subtasks = _labels_mapping(block["subtasks"], "labels.subtasks", ("events",))
+        subtask_events = subtasks.get("events")
+        if subtask_events is not None and not isinstance(subtask_events, str):
+            raise ValueError(
+                "labels.subtasks.events must be a string of comma-separated patterns, such as "
+                f"'grasp*,!tag:qa', got {subtask_events!r}."
+            )
+    return LabelsSpec(task=task_spec, subtask_events=subtask_events)
+
+
+def _parse_task_label_sources(raw: Any) -> tuple[tuple[TaskLabelSource, ...], bool]:
+    """Parse ``labels.task.from`` into its record sources and whether ``task_topic`` follows them."""
+    spellings = (
+        f"{TASK_TOPIC_SOURCE!r} or '<kind>:<name>' with <kind> one of {list(_TASK_LABEL_SOURCE_KINDS)}"
+    )
+    if not isinstance(raw, list) or not raw or not all(isinstance(entry, str) for entry in raw):
+        raise ValueError(f"labels.task.from must be a non-empty list of sources, each {spellings}.")
+    # The task topic is read with the episode's data, after every record
+    # source is known, so it can only be the last source tried.
+    task_topic = raw[-1].strip() == TASK_TOPIC_SOURCE
+    sources: list[TaskLabelSource] = []
+    for entry in raw[:-1] if task_topic else raw:
+        if entry.strip() == TASK_TOPIC_SOURCE:
+            raise ValueError(f"labels.task.from: {TASK_TOPIC_SOURCE!r} must be the last source, and listed once.")
+        kind, _, name = (part.strip() for part in entry.partition(":"))
+        if kind not in _TASK_LABEL_SOURCE_KINDS or not name:
+            raise ValueError(f"labels.task.from: unknown source {entry!r}; a source is {spellings}.")
+        sources.append(TaskLabelSource(kind, name))
+    return tuple(sources), task_topic
+
+
+def record_task_label(
+    spec: TaskLabelSpec,
+    *,
+    source_type: Literal["event", "session"],
+    source_id: str,
+    metadata: dict[str, Any],
+    custom_fields: dict[str, Any],
+) -> str | None:
+    """Return the task label an episode's own record gives, or ``None`` when it gives none.
+
+    Tries the ``episode_*`` sources of ``spec`` for an event episode and the
+    ``session_*`` sources for a session episode, in order. A metadata value
+    counts when it is truthy and is used as text. A custom field value
+    counts when it is a non-blank string.
+
+    ``custom_fields`` must come from a record read by id: such a record has
+    a key for every custom field the organization defines for that kind of
+    record, set to ``None`` where the record has no value.
+
+    Raises:
+        ValueError: A custom field source names a field ``custom_fields``
+            has no key for, or whose value is not text.
+    """
+    scope = "episode" if source_type == "event" else "session"
+    sources = [source for source in spec.sources if source.kind.startswith(scope)]
+    # Check every custom field source before trying any, even one that an
+    # earlier source makes unnecessary on this record, so that a mistyped
+    # field name fails the export on its first record and not only on a
+    # record that needs the field.
+    for source in sources:
+        if source.kind.endswith("_metadata"):
+            continue
+        if source.name not in custom_fields:
+            raise ValueError(
+                f"labels.task.from names the custom field {source.name!r}, but {source_type} {source_id} "
+                f"has no such field. Define it for {source_type}s in your organization and wait until it "
+                f"is ready, or correct the name; the {source_type}'s custom fields are "
+                f"{sorted(custom_fields)}."
+            )
+        value = custom_fields[source.name]
+        if value is not None and not isinstance(value, str):
+            raise ValueError(
+                f"labels.task.from names the custom field {source.name!r}, whose value on {source_type} "
+                f"{source_id} is a {type(value).__name__} ({value!r}). A task label needs a String or "
+                "Enum custom field."
+            )
+    for source in sources:
+        if source.kind.endswith("_metadata"):
+            value = metadata.get(source.name)
+            if value:
+                return str(value)
+        elif (custom_fields[source.name] or "").strip():
+            return custom_fields[source.name]
+    return None
+
+
 def load_contract(path: Path | str) -> Contract:
     """Load + normalize contract YAML into dataclasses."""
     d = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
@@ -2184,6 +2423,7 @@ def load_contract(path: Path | str) -> Contract:
                 f"actions[{idx}] (key {_spec_key_for_error(it)!r}): {e}"
             ) from e
 
+    labels = _parse_labels(d.get("labels"))
     tks = []
     for idx, it in enumerate(d.get("tasks") or []):
         try:
@@ -2224,8 +2464,10 @@ def load_contract(path: Path | str) -> Contract:
         observations=obs,
         videos=videos,
         actions=acts,
-        tasks=tks,
+        # Without ``task_topic`` in ``labels.task.from``, the stream is not read.
+        tasks=tks if labels.task.task_topic else [],
         robot_type=d.get("robot_type"),
         action_lead_steps=int(d.get("action_lead_steps", 0)),
+        labels=labels,
     )
 

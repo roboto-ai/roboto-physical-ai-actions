@@ -16,6 +16,7 @@ dataset; the contract is applied identically to every episode.
 - [Video / image specs](#video--image-specs)
 - [Action specs](#action-specs)
 - [Task specs](#task-specs)
+- [Labels](#labels)
 - [Selectors and `lerobot_names`](#selectors-and-lerobot_names)
 - [Alignment](#alignment)
 - [Transforms](#transforms)
@@ -67,7 +68,8 @@ actions:
 | `action_lead_steps` | int     | `0`           | Shift action sampling N frames into the future to compensate for control delay. `0` means action[t] is read at the same instant as observation[t].                   |
 | `observations`      | list    | `[]`          | Observation streams. Entries with an `image:` block are routed to the video pipeline; entries without become numeric observation features. See below.                |
 | `actions`           | list    | `[]`          | Action streams. Become numeric action features.                                                                                                                      |
-| `tasks`             | list    | `[]`          | Optional task channels (e.g., language prompts). The first declared spec's first in-window `std_msgs/msg/String` message becomes the episode's LeRobot `task` label; see [Task specs](#task-specs).|
+| `tasks`             | list    | `[]`          | Optional task channels (e.g., language prompts). The first declared spec's first in-window `std_msgs/msg/String` message becomes the episode's LeRobot `task` label when no source before it in [`labels.task.from`](#labels) gives one; see [Task specs](#task-specs).|
+| `labels`            | mapping | see [Labels](#labels) | Where each episode's `task` label comes from (metadata, a custom field, the `tasks:` stream), what happens to an episode without one, and which events become sub-tasks. |
 
 ## Observation specs
 
@@ -213,22 +215,105 @@ tasks:
     type: std_msgs/msg/String
 ```
 
-Resolution runs once per episode, in this order:
+Unless the contract's [`labels`](#labels) block says otherwise, resolution
+runs once per episode, in this order:
 
-1. **The Roboto event's own `task` metadata**, when present and non-empty.
-   This always wins and the `tasks:` stream below is not even consulted.
-2. **The `tasks:` stream**, when the event carries no `task` metadata: the
-   payload of the *first* `std_msgs/msg/String` message from the *first*
-   declared task spec whose timestamp falls within the episode's window. If
-   more than one spec is declared, only the first is used and a warning
-   names the ones ignored.
-3. **`"default"`**, when neither of the above yields a value — no event
+1. **The `task` metadata of the episode's event or session**, when present
+   and non-empty. This always wins and the `tasks:` stream below is not
+   even consulted.
+2. **The `tasks:` stream**, when the event or session carries no `task`
+   metadata: the payload of the *first* `std_msgs/msg/String` message from
+   the *first* declared task spec whose timestamp falls within the
+   episode's window. If more than one spec is declared, only the first is
+   used and a warning names the ones ignored.
+3. **`"default"`**, when neither of the above yields a value — no `task`
    metadata, no `tasks:` block, or no in-window message on the first spec's
    topic.
 
 Only `std_msgs/msg/String` is meaningful here; a task spec pointed at a
 different message type raises a `ValueError` naming the spec if its decoded
 payload isn't a string.
+
+## Labels
+
+Optional. The `labels:` block says where each episode's LeRobot `task`
+label is stored in your organization, what the export does with an episode
+that has none, and which events become sub-tasks. A contract without it
+behaves as described under [Task specs](#task-specs).
+
+```yaml
+labels:
+  task:
+    from: ["session_custom_field:instruction", "session_metadata:task", task_topic]
+    on_missing: error
+  subtasks:
+    events: "grasp*,!tag:qa"
+```
+
+### `labels.task`
+
+| Field        | Type   | Default | Description |
+|--------------|--------|---------|-------------|
+| `from`       | list   | `["episode_metadata:task", "session_metadata:task", task_topic]` | The sources of the label, tried in order. The first that gives a value labels the episode. |
+| `on_missing` | string | `fallback` | What happens to an episode no source labels. `fallback` gives it the `fallback` label. `error` fails the export. |
+| `fallback`   | string | `"default"` | The label of an episode no source labels. Cannot be set together with `on_missing: error`. |
+
+A source is one of:
+
+| Source | Reads |
+|--------|-------|
+| `episode_metadata:<key>` | The metadata key `<key>` of the event, for an episode of an event collection. Any non-empty value, as text. |
+| `session_metadata:<key>` | The metadata key `<key>` of the session, for an episode of a session collection. Any non-empty value, as text. |
+| `episode_custom_field:<name>` | The custom field `<name>` of the event, for an episode of an event collection. |
+| `session_custom_field:<name>` | The custom field `<name>` of the session, for an episode of a session collection. |
+| `task_topic` | The [`tasks:`](#task-specs) stream. It can only be the last source. A recording without the stream's topic gets no label from it. |
+
+An `episode_*` source gives nothing for a session's episode, and a
+`session_*` source nothing for an event's episode, so one contract can name
+both and serve both kinds of collection.
+
+Name a String or Enum custom field that your organization has defined for
+sessions (or for events) and that is ready. For a session with no value,
+or a blank one, in the field, the export tries the next source. A field
+that is not defined, or whose value is a number or a boolean, fails the
+export before anything is converted, with an error that names the field.
+A Timestamp field's value is an ISO 8601 string, which the export uses as
+the label.
+
+With `on_missing: error`, an export with events or sessions that lack a
+label fails before anything is converted and lists up to ten of them. When
+the label can still come from the task topic (`from` ends with `task_topic`
+and the contract declares `tasks:`), the export finds a missing label only
+when it reads the episode's data, and fails at that episode.
+
+Without `on_missing: error`, an episode no source labels is exported with
+the `fallback` label, and the export counts those episodes as
+`task_fallback_count` in `manifest.json`, in `meta/roboto_lineage.json` and
+in the export facts on the output dataset's metadata. The count is the
+number of episodes whose label equals `fallback`. When the count is not zero
+and the contract sets neither `fallback` nor `on_missing`, the export also
+logs one error line that says how many episodes got the `fallback` label
+and which sources were tried; the export still completes. Set `fallback`
+(for example `fallback: default`) to state that unlabelled episodes are
+expected, which silences the line.
+
+Adding or changing `labels` changes the contract, so with `episode_cache`
+the next export converts every episode again.
+
+### `labels.subtasks`
+
+| Field    | Type   | Default | Description |
+|----------|--------|---------|-------------|
+| `events` | string | every event | Which events on a session become its episode's sub-tasks, by event name or tag: comma-separated glob patterns on the event name, or on its tags when written `tag:<glob>`, where a leading `!` excludes. `grasp*,lift` uses only those events; `!qa/*` uses every event except those under `qa/`; `tag:subtask` uses the events tagged `subtask`; `grasp*,!tag:qa` uses the `grasp*` events not tagged `qa`. |
+
+Earlier releases of the action took this selection as a `subtask_events`
+parameter. The action no longer defines that parameter. An invocation or a
+trigger that still passes it fails before anything is converted, with an
+error that says to move the value here, and `roboto actions invoke-local`
+refuses it as a parameter the action does not define.
+
+A key or value under `labels` that this version of the action does not
+support is refused when the contract is loaded.
 
 ## Selectors and `lerobot_names`
 

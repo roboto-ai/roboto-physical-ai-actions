@@ -70,8 +70,9 @@ class EventTask(NamedTuple):
     keeps the writer's episode_index assignment deterministic regardless of
     worker completion order.
 
-    ``task_label`` is the *raw* Roboto event ``task`` metadata only (``None``
-    when absent/empty) — it is not yet the final LeRobot task string.
+    ``task_label`` is only the label the episode's own event or session
+    gives (``record_task_label``; ``None`` when it gives none) — it is not
+    yet the final LeRobot task string.
     ``_worker_build_episode`` resolves the final label via
     ``resolve_task_label`` once the episode's ``DataCollection`` (and thus
     any contract ``tasks:`` stream) is in hand, and that resolved value is
@@ -166,7 +167,7 @@ def _build_episode(task: EventTask, spool: SpoolWriter | None) -> WorkerEpisode:
         spool=spool,
     )
 
-    # ``task.task_label`` is only the raw event metadata (may be ``None``);
+    # ``task.task_label`` is only the label from the record (may be ``None``);
     # resolve the final label now that ``episode_data`` — and thus any
     # contract ``tasks:`` stream — is available. The episode window here is
     # the unbuffered event boundary, not the buffered fetch range above.

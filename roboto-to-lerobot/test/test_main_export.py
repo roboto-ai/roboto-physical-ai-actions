@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -159,9 +160,9 @@ def export(tmp_path, monkeypatch):
     missing from the first has no device.
     """
     harness = _Harness(tmp_path, monkeypatch)
-    contract = load_contract(harness.contract_path)
-    (harness.assets.root / _CONTRACT_ASSET).parent.mkdir(parents=True)
-    (harness.assets.root / _CONTRACT_ASSET).write_text(_CONTRACT)
+    contract_asset = harness.assets.root / _CONTRACT_ASSET
+    contract_asset.parent.mkdir(parents=True)
+    contract_asset.write_text(_CONTRACT)
     created: list[_FakeDataset] = []
     existing = {"ds_existing": _FakeDataset("ds_existing")}
     # ``main`` would redirect the test process's stderr and serialize the fake topics' records.
@@ -190,6 +191,8 @@ def export(tmp_path, monkeypatch):
         collection = SimpleNamespace(
             record=SimpleNamespace(version=1, resource_type=resource_type, name=_COLLECTION_NAME),
         )
+        # Read per run, so a test can write another contract to the org's assets before it exports.
+        contract = load_contract(contract_asset)
         prepared = {s.scope_key: PreparedScope(contract, harness.topics, []) for s in sources}
         monkeypatch.setattr(roboto.Collection, "from_id", lambda collection_id: collection)
         monkeypatch.setattr(main_mod, "resolve_episode_sources", lambda *_: ResolvedSources(sources, prepared))
@@ -217,6 +220,14 @@ def _session_sources(*indices: int) -> list[EpisodeSource]:
     return [
         EpisodeSource("session", f"se_{i}", f"se_{i}", (_DS,), start, end, {"task": task})
         for i, (_, start, end, task) in zip(indices, _events(*indices), strict=True)
+    ]
+
+
+def _sessions_with_instruction(*instructions: str | None) -> list[EpisodeSource]:
+    """Sessions without ``task`` metadata, whose custom field ``instruction`` holds each of ``instructions``."""
+    return [
+        replace(session, metadata={}, custom_fields={"instruction": instruction})
+        for session, instruction in zip(_session_sources(*range(len(instructions))), instructions, strict=True)
     ]
 
 
@@ -356,6 +367,7 @@ def test_new_dataset_records_the_export_and_a_repo_id_unique_to_it(export):
         "contract_path": _CONTRACT_ASSET,
         "total_episodes": 2,
         "total_frames": export_metadata["total_frames"],
+        "task_fallback_count": 0,
         "lerobot_version": main_mod._pkg_version("lerobot"),
         "robot_type": "test_arm",
         "had_dedup": False,
@@ -683,3 +695,132 @@ def test_no_spool_file_is_uploaded_or_left_behind_by_an_export(export, monkeypat
     assert [path for path in dataset.files if path.endswith(".spool") or "_spool" in path.split("/")] == []
     left = [p for p in export.harness.tmp_path.glob("iv_*/**/*") if p.suffix == ".spool" or p.name == "_spool"]
     assert left == []
+
+
+def _extend_contract(export, yaml: str) -> None:
+    """Add ``yaml`` to the contract the next export reads from the org's assets."""
+    (export.harness.assets.root / _CONTRACT_ASSET).write_text(_CONTRACT + yaml)
+
+
+_LABELLED_BY_CUSTOM_FIELD = """\
+labels:
+  task:
+    from: ["session_custom_field:instruction"]
+    on_missing: error
+"""
+
+
+def test_contract_that_names_a_custom_field_labels_each_episode_with_its_value(export):
+    # Arrange
+    _extend_contract(export, _LABELLED_BY_CUSTOM_FIELD)
+    sessions = _sessions_with_instruction("wipe the table", "stack the cups")
+
+    # Act
+    out = export(
+        roboto.CollectionResourceType.Session, sessions, **_RUNTIME_UPLOAD, episode_cache="true",
+    ).staging
+
+    # Assert
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert [e["task"] for e in manifest["episode_to_event"]] == ["wipe the table", "stack the cups"]
+    assert manifest["task_fallback_count"] == 0
+
+
+def test_session_without_a_label_fails_the_export_before_converting_when_the_contract_requires_one(export):
+    # Arrange
+    _extend_contract(export, _LABELLED_BY_CUSTOM_FIELD)
+    sessions = _sessions_with_instruction("wipe the table", None)
+
+    # Act
+    with pytest.raises(ValueError, match=r"1 of 2 episode.*se_1"):
+        export(roboto.CollectionResourceType.Session, sessions, episode_cache="true")
+
+    # Assert
+    assert export.harness.converted == [[]]
+    assert export.created == []
+
+
+def test_episode_that_the_task_topic_leaves_unlabelled_fails_an_export_that_requires_a_label(export):
+    """When the contract reads a task topic, a label is known to be missing only once the episode's data is read.
+
+    The export fails then too, instead of skipping that episode and exporting the others.
+    """
+    # Arrange
+    # The recording has no /task topic, so the topic labels no episode.
+    _extend_contract(
+        export,
+        "tasks:\n  - {key: task, topic: /task, type: std_msgs/msg/String}\n"
+        "labels: {task: {on_missing: error}}\n",
+    )
+    labelled, unlabelled = _session_sources(0, 1)
+    sessions = [labelled, replace(unlabelled, metadata={})]
+
+    # Act
+    with pytest.raises(ValueError, match=r"se_1.*on_missing is 'error'"):
+        export(roboto.CollectionResourceType.Session, sessions, episode_cache="true")
+
+    # Assert
+    assert export.created == []
+
+
+@pytest.mark.parametrize(
+    ("labels", "label", "reported"),
+    [("", "default", True), ("labels: {task: {fallback: unlabelled}}\n", "unlabelled", False)],
+    ids=["fallback-not-declared", "fallback-declared"],
+)
+def test_export_counts_unlabelled_episodes_and_reports_them_unless_the_contract_accepts_the_fallback(
+    export, caplog, labels, label, reported,
+):
+    """Unlabelled episodes export with the fallback label, and an ERROR line reports them unless the contract sets it."""
+    # Arrange
+    _extend_contract(export, labels)
+    sessions = _sessions_with_instruction(None, None)
+
+    # Act
+    out = export(
+        roboto.CollectionResourceType.Session, sessions, **_RUNTIME_UPLOAD, episode_cache="true",
+    ).staging
+
+    # Assert
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert [e["task"] for e in manifest["episode_to_event"]] == [label, label]
+    assert manifest["task_fallback_count"] == 2
+    lineage = json.loads((out / "combined" / "meta" / "roboto_lineage.json").read_text())
+    assert lineage["task_fallback_count"] == 2
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert any(f"2 of 2 episode(s) are labelled {label!r}" in message for message in errors) == reported
+
+
+@_v3_only
+@pytest.mark.parametrize(
+    ("events", "labelled"), [("lift", False), ("grasp", True)], ids=["selects-another-event", "selects-the-event"],
+)
+def test_only_the_events_the_contract_selects_become_subtasks(export, events, labelled):
+    # Arrange
+    _extend_contract(export, f"labels: {{subtasks: {{events: {events}}}}}\n")
+    (_, start, end, task), = _events(0)
+    grasp = SubtaskWindow("ev_grasp", "grasp", start + 2 * _SECOND // 10, start + 6 * _SECOND // 10)
+    session = EpisodeSource("session", "se_0", "se_0", (_DS,), start, end, {"task": task}, (grasp,))
+
+    # Act
+    out = export(
+        roboto.CollectionResourceType.Session, [session], **_RUNTIME_UPLOAD, episode_cache="true",
+    ).staging
+
+    # Assert
+    # ``subtasks`` is null when no episode got a sub-task.
+    assert (json.loads((out / "manifest.json").read_text())["subtasks"] is not None) == labelled
+
+
+def test_removed_subtask_events_parameter_is_refused_before_converting(export):
+    """An invocation that passes it would otherwise get every event as a sub-task, not only the events it names."""
+    # Act
+    with pytest.raises(ValueError, match=r"labels\.subtasks\.events"):
+        export(
+            roboto.CollectionResourceType.Session, _session_sources(0), episode_cache="true",
+            subtask_events="grasp",
+        )
+
+    # Assert
+    assert export.harness.converted == [[]]
+    assert export.created == []

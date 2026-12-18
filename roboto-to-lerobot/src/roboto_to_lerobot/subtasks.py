@@ -1,8 +1,8 @@
 """Turn the events on a session into LeRobot sub-tasks.
 
 Each event on a session in the input collection labels the frames of that
-session's episode, using the event's name as the sub-task. The
-``subtask_events`` parameter narrows the events by name or tag
+session's episode, using the event's name as the sub-task. The contract's
+``labels.subtasks.events`` narrows the events by name or tag
 (:func:`parse_event_patterns`). The labels are written the way lerobot >= 0.6
 reads them: ``style="subtask"`` rows in the ``language_persistent`` column.
 The ``subtask_index`` / ``meta/subtasks.parquet`` layout some LeRobot docs
@@ -20,7 +20,7 @@ left-out frames, so that each label stays on the frames its event covers.
 
 The columns are added after the dataset is finalized and merged, so sharded
 writing and video encoding are unaffected. A dataset whose sessions have no
-event that ``subtask_events`` selects is left exactly as it was written.
+event that ``labels.subtasks.events`` selects is left exactly as it was written.
 """
 
 from __future__ import annotations
@@ -123,8 +123,8 @@ def _matches(pattern: str, window: SubtaskWindow) -> bool:
 ALL_EVENTS = EventPatterns()
 
 
-def parse_event_patterns(raw: object) -> EventPatterns:
-    """Parse the ``subtask_events`` parameter: comma-separated globs on event names, or on tags as ``tag:<glob>``.
+def parse_event_patterns(raw: str | None) -> EventPatterns:
+    """Parse ``labels.subtasks.events``: comma-separated globs on event names, or on tags as ``tag:<glob>``.
 
     A leading ``!`` excludes. Whitespace around a pattern, after ``!`` and
     after ``tag:`` is ignored, and a pattern with an empty glob is skipped.
@@ -132,7 +132,7 @@ def parse_event_patterns(raw: object) -> EventPatterns:
     """
     include: list[str] = []
     exclude: list[str] = []
-    for part in str(raw or "").split(","):
+    for part in (raw or "").split(","):
         pattern = part.strip()
         patterns = exclude if pattern.startswith("!") else include
         pattern = pattern.removeprefix("!").strip()

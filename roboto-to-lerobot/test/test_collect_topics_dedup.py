@@ -1,10 +1,12 @@
 """Tests for the duplicate-topic dedup in collect_topics_from_dataset."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
+import pytest
 from roboto_to_lerobot.contract_utils import (
     ActionSpec,
     Contract,
     ObservationSpec,
+    TaskSpec,
     collect_topics_from_dataset,
 )
 
@@ -123,3 +125,27 @@ def test_count_differs_not_a_duplicate():
 
     assert len(topics[name]) == 2
     assert dedup == []
+
+
+@pytest.mark.parametrize(
+    ("recorded_topics", "expected"),
+    [
+        (["/state", "/task/prompt"], {"/state", "/task/prompt"}),
+        (["/state"], {"/state"}),
+    ],
+    ids=["recorded", "not-recorded"],
+)
+def test_task_topic_is_collected_when_recorded_and_its_absence_is_no_error(recorded_topics, expected):
+    """A recording may lack the task topic; its episodes then get their label elsewhere."""
+    # Arrange
+    contract = replace(
+        _contract_with_topic("/state"),
+        tasks=[TaskSpec(key="prompt", topic="/task/prompt", type="std_msgs/msg/String")],
+    )
+    topics = [FakeTopic(name, "fl_a", f"tp_{i}", 0, 1000, 50) for i, name in enumerate(recorded_topics)]
+
+    # Act
+    found, _ = collect_topics_from_dataset(FakeDataset([FakeFile("a.mcap", topics)]), contract)
+
+    # Assert
+    assert set(found) == expected

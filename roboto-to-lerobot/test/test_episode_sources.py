@@ -1,12 +1,19 @@
 """Tests for resolving a collection of sessions into episode sources."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
 import pytest
 import roboto
 from roboto.exceptions import RobotoFeatureNotAvailableException
 from roboto_to_lerobot import episode_sources, subtasks
-from roboto_to_lerobot.contract_utils import ActionSpec, Contract, ObservationSpec
+from roboto_to_lerobot.contract_utils import (
+    ActionSpec,
+    Contract,
+    LabelsSpec,
+    ObservationSpec,
+    TaskLabelSource,
+    TaskLabelSpec,
+)
 from roboto_to_lerobot.episode_sources import (
     EpisodeSource,
     annotate_manifest_entry,
@@ -45,6 +52,7 @@ class FakeSession:
     min_timestamp_ns: int | None = None
     max_timestamp_ns: int | None = None
     metadata: dict = field(default_factory=dict)
+    custom_fields: dict = field(default_factory=dict)
     events: list = field(default_factory=list)
     has_session_events: bool = True
 
@@ -55,6 +63,23 @@ class FakeSession:
         if not self.has_session_events:
             raise RobotoFeatureNotAvailableException("no session events in this org")
         return list(self.events)
+
+
+class _Sessions:
+    """``roboto.Session`` stand-in.
+
+    ``Session(record)`` returns the record unchanged; ``Session.from_id``
+    returns the session registered under that id.
+    """
+
+    def __init__(self, by_id: dict) -> None:
+        self._by_id = by_id
+
+    def __call__(self, record):
+        return record
+
+    def from_id(self, session_id):
+        return self._by_id[session_id]
 
 
 def _session_file(file_id, dataset_id="ds_a", lo=None, hi=None, offset=0):
@@ -93,17 +118,18 @@ def platform(monkeypatch):
     """Stand in for ``roboto.Session`` / ``roboto.File`` lookups.
 
     ``resolve_episode_sources`` builds sessions from the collection's
-    hydrated records and looks files up by id; both are routed to fakes
-    registered on the returned namespace.
+    hydrated records, reads each session again by id when the contract
+    labels tasks from a session custom field, and looks files up by id;
+    each is routed to fakes registered on the returned namespace.
     """
-    state = SimpleNamespace(files={}, file_events={})
+    state = SimpleNamespace(files={}, file_events={}, sessions_by_id={})
     monkeypatch.setattr(
         subtasks.roboto.Event, "get_by_file",
         lambda file_id: iter(state.file_events.get(file_id, [])),
     )
     fake_roboto = SimpleNamespace(
         CollectionResourceType=roboto.CollectionResourceType,
-        Session=lambda record: record,
+        Session=_Sessions(state.sessions_by_id),
         SessionRecord=SimpleNamespace(model_validate=lambda r: r),
         File=SimpleNamespace(from_id=lambda fid: state.files[fid]),
     )
@@ -263,3 +289,24 @@ def test_org_without_session_events_uses_the_events_on_the_sessions_files(platfo
     )
 
     assert _subtasks(session) == [("grasp", ("qa",)), ("span", ())]
+
+
+def test_session_labelled_by_a_custom_field_is_read_by_id_for_its_custom_fields(platform):
+    """A session hydrated with its collection carries no custom fields; one read by id does."""
+    # Arrange
+    platform.add_file("fl_1", "ds_a", 100, 200)
+    files = [_session_file("fl_1")]
+    hydrated = FakeSession("se_1", files, min_timestamp_ns=100, max_timestamp_ns=200)
+    platform.sessions_by_id["se_1"] = FakeSession(
+        "se_1", files, min_timestamp_ns=100, max_timestamp_ns=200,
+        custom_fields={"instruction": "wipe the table"},
+    )
+    contract = replace(_contract(), labels=LabelsSpec(task=TaskLabelSpec(
+        sources=(TaskLabelSource("session_custom_field", "instruction"),),
+    )))
+
+    # Act
+    sources, _ = resolve_episode_sources(_collection([hydrated]), contract)
+
+    # Assert
+    assert sources[0].custom_fields == {"instruction": "wipe the table"}
