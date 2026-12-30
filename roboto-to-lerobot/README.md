@@ -27,6 +27,21 @@ upload destination, or else into a new dataset (see [Output](#output)).
 > [`labels.subtasks.events`](CONTRACT.md#labelssubtasks) in the contract to
 > the same value, and remove the parameter from invocations and triggers:
 > an export that still receives it fails before it converts anything.
+>
+> `stage: pre` low-pass filters are now designed for the topic's mean rate in
+> the episode. They were designed for its median time step, which is too short
+> for a topic whose messages are logged in pairs or bursts, so the filter cut
+> far below its `cutoff_hz`. If a contract has a `stage: pre`
+> `butterworth_lowpass`, or a `butterworth_lowpass_causal` without `fs_hz`, and
+> no `resample_uniform` before it, convert again any dataset made from such a
+> topic. Do not merge its old episodes with new ones. Three more things change:
+>
+> - A filter without `fs_hz` refuses a topic that pauses or changes its rate,
+>   and the export skips that episode. See
+>   [the remedies](CONTRACT.md#built-in-transforms).
+> - `butterworth_lowpass` now uses `fs_hz`, which it ignored before.
+> - `resample_uniform` returns as many samples as the topic has messages, so
+>   the values of streams that use it change slightly.
 
 The Roboto docs also cover this action:
 [Convert Robot Data to a LeRobot Dataset](https://docs.roboto.ai/user-guides/convert-to-lerobot.html)

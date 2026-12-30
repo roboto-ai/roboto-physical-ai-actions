@@ -1,7 +1,9 @@
-"""Tests that contract transforms make ``align: linear`` interpolate rotations, angles and polar vectors correctly.
+"""Tests that contract transforms make ``align: linear`` interpolate rotations, angles and polar vectors correctly,
+and that ``stage: pre`` low-pass filters cut at their ``cutoff_hz`` however the topic's messages were logged.
 
 Each test converts a synthetic topic through the real ``DataCollection`` and
-``generate_frames``: a 10 Hz source resampled to a 30 fps timeline.
+``generate_frames``: a 10 Hz source, or 1 kHz for the filters, resampled to a
+30 fps timeline.
 """
 
 from __future__ import annotations
@@ -27,15 +29,17 @@ _STEP_NS = fps_to_time_step_ns(30)
 _REFERENCE_S = np.arange(0, 61) * _STEP_NS / 1e9  # 30 fps over the same 2 s
 
 
-def _topic_df(columns: dict[str, np.ndarray], *, text_field: bool = True) -> pd.DataFrame:
-    """Rows shaped like a fetched topic: one column per field and an int64 ``timestamp``.
+def _topic_df(
+    columns: dict[str, np.ndarray], *, text_field: bool = True, logged_s: np.ndarray = _SOURCE_S,
+) -> pd.DataFrame:
+    """Rows shaped like a fetched topic: one column per field and an int64 ``timestamp``, from ``logged_s``.
 
     ``text_field`` adds a string field, as a ROS message's ``header.frame_id``.
     """
     df = pd.DataFrame({name: np.asarray(values, dtype=np.float64) for name, values in columns.items()})
     if text_field:
         df["frame_id"] = "base"
-    df["timestamp"] = pd.Series(_T0 + np.round(_SOURCE_S * 1e9).astype(np.int64), dtype="int64")
+    df["timestamp"] = pd.Series(_T0 + np.round(logged_s * 1e9).astype(np.int64), dtype="int64")
     return df
 
 
@@ -214,3 +218,85 @@ def test_topic_with_only_numeric_fields_aligns(tmp_path, section, key):
     # Assert
     assert len(values) == len(_REFERENCE_S)
     np.testing.assert_allclose(values[:, 0], np.interp(_REFERENCE_S, _SOURCE_S, position), atol=1e-6)
+
+
+_SENSOR_S = np.arange(2000) / 1000  # 1 kHz for 2 s
+# Two messages every 2 ms, 0.1 ms apart: the mean time step is the sensor's 1 ms, the median step 0.1 ms.
+_PAIRED_S = _SENSOR_S - np.arange(2000) % 2 * 9e-4
+
+
+def _convert_filtered(tmp_path: Path, transform: str, logged_s: np.ndarray, sampled_s: np.ndarray) -> np.ndarray:
+    """Convert a 5 Hz sine of amplitude 1 with ``transform``; return the value of every frame of ``_REFERENCE_S``."""
+    df = _topic_df({"fx": np.sin(2 * np.pi * 5 * sampled_s)}, logged_s=logged_s)
+    return _convert(tmp_path, stream=f"""
+        - key: observation.state
+          topic: /pose
+          type: string_typed_msg
+          selector: {{names: [fx]}}
+          align: {{method: linear, tolerance_ms: 500}}
+          transforms:
+            - {transform}
+    """, df=df)[:, 0]
+
+
+def _amplitude_at_5_hz(values: np.ndarray, start_s: float, end_s: float) -> float:
+    """Return the amplitude of the 5 Hz sine that best fits the frames from ``start_s`` to ``end_s``."""
+    fitted = (_REFERENCE_S >= start_s) & (_REFERENCE_S <= end_s)
+    phase = 2 * np.pi * 5 * _REFERENCE_S[fitted]
+    sine_and_cosine = np.linalg.lstsq(np.column_stack([np.sin(phase), np.cos(phase)]), values[fitted], rcond=None)[0]
+    return float(np.linalg.norm(sine_and_cosine))
+
+
+@pytest.mark.parametrize(
+    "logged_s",
+    [
+        pytest.param(_PAIRED_S, id="pairs_0.1_ms_apart"),
+        pytest.param(_SENSOR_S - np.arange(2000) % 2 * 1e-3, id="pairs_with_one_time"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("transform", "gain_at_cutoff"),
+    [
+        # The zero-phase filter passes over the signal twice, so its gain is the causal filter's squared.
+        pytest.param("butterworth_lowpass", 0.5, id="zero_phase"),
+        pytest.param("butterworth_lowpass_causal", np.sqrt(0.5), id="causal"),
+    ],
+)
+def test_pre_low_pass_cuts_at_its_cutoff_on_a_topic_logged_in_pairs(tmp_path, transform, gain_at_cutoff, logged_s):
+    """A sine at ``cutoff_hz`` keeps the share of its amplitude that the filter has at its cutoff,
+    although the messages of an evenly sampling sensor were logged two at a time."""
+    # Act
+    values = _convert_filtered(tmp_path, f"{{type: {transform}, stage: pre, cutoff_hz: 5}}", logged_s, _SENSOR_S)
+
+    # Assert: away from the ends, where the filter has settled.
+    assert _amplitude_at_5_hz(values, 0.5, 1.5) == pytest.approx(gain_at_cutoff, abs=0.03)
+
+
+@pytest.mark.parametrize("transform", ["butterworth_lowpass", "butterworth_lowpass_causal"])
+@pytest.mark.parametrize(
+    "kept",
+    [
+        pytest.param((_SENSOR_S < 0.3) | (_SENSOR_S >= 0.6), id="pause"),
+        pytest.param((_SENSOR_S < 1) | (np.arange(2000) % 2 == 0), id="half_the_rate_from_1_s"),
+    ],
+)
+def test_pre_low_pass_refuses_a_topic_without_a_steady_rate(tmp_path, transform, kept):
+    """A topic that pauses or changes its rate is refused, by an error that names the stream and
+    the parameter that states the sensor's rate."""
+    logged_s = _SENSOR_S[kept]
+    with pytest.raises(ValueError, match=r"observation\.state.*fs_hz"):
+        _convert_filtered(tmp_path, f"{{type: {transform}, stage: pre, cutoff_hz: 5}}", logged_s, logged_s)
+
+
+def test_fs_hz_sets_the_rate_of_a_zero_phase_pre_low_pass(tmp_path):
+    """With ``fs_hz``, a topic that is logged in pairs and pauses converts, and its filter cuts at ``cutoff_hz``."""
+    # Arrange
+    kept = (_SENSOR_S < 0.3) | (_SENSOR_S >= 0.6)
+
+    # Act
+    values = _convert_filtered(
+        tmp_path, "{type: butterworth_lowpass, stage: pre, cutoff_hz: 5, fs_hz: 1000}", _PAIRED_S[kept], _SENSOR_S[kept],
+    )
+
+    # Assert: away from the pause and from the end, where the filter has settled.
+    assert _amplitude_at_5_hz(values, 1.0, 1.6) == pytest.approx(0.5, abs=0.03)
