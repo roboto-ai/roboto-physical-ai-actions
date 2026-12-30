@@ -34,7 +34,7 @@ upload destination, or else into a new dataset (see [Output](#output)).
 > far below its `cutoff_hz`. If a contract has a `stage: pre`
 > `butterworth_lowpass`, or a `butterworth_lowpass_causal` without `fs_hz`, and
 > no `resample_uniform` before it, convert again any dataset made from such a
-> topic. Do not merge its old episodes with new ones. Three more things change:
+> topic. Do not merge its old episodes with new ones. More things change:
 >
 > - A filter without `fs_hz` refuses a topic that pauses or changes its rate,
 >   and the whole export then fails with an `UnsteadyRateError` that names the
@@ -42,8 +42,16 @@ upload destination, or else into a new dataset (see [Output](#output)).
 >   therefore fail now, until you apply one of
 >   [the remedies](CONTRACT.md#built-in-transforms).
 > - `butterworth_lowpass` now uses `fs_hz`, which it ignored before.
+> - After a dropout too short to be refused, a topic's mean rate is below the
+>   sensor's rate, and the filter's real cutoff is above `cutoff_hz` by the same
+>   share. Setting `fs_hz` to the rate the sensor samples at corrects this. If a
+>   topic instead loses single messages throughout, leave `fs_hz` out: the mean
+>   rate is then the right one, and the sensor's rate would put the cutoff too
+>   low.
 > - `resample_uniform` returns as many samples as the topic has messages, so
->   the values of streams that use it change slightly.
+>   the values of streams that use it change: slightly when the signal is
+>   smooth, and more when it is noisy and its message times jitter, because a
+>   frame can then take a neighbouring message.
 
 The Roboto docs also cover this action:
 [Convert Robot Data to a LeRobot Dataset](https://docs.roboto.ai/user-guides/convert-to-lerobot.html)

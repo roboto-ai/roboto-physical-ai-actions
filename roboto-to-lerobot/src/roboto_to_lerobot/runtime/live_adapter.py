@@ -137,9 +137,9 @@ class LiveAdapter:
         On observations, ``butterworth_lowpass_causal`` additionally
         requires:
           - ``stage: pre`` → a declared ``fs_hz`` param. Pre-stage
-            transforms run on the raw stream at whatever rate training
-            happened to measure (``lerobot.py``'s ``raw_fs``) — a number
-            the live runtime has no way to reconstruct on its own.
+            transforms run on the raw stream at the topic's mean rate in
+            each episode (``lerobot.py``'s ``raw_fs``) — a number the
+            live runtime has no way to reconstruct on its own.
             Declaring ``fs_hz`` in the contract is what lets training and
             deployment design *identical* filter coefficients; see
             ``transforms.py``'s ``_butterworth_lowpass_causal`` docstring
@@ -202,10 +202,11 @@ class LiveAdapter:
                 raise ValueError(
                     f"Spec key={spec.key!r} topic={spec.topic!r} declares a "
                     f"stage:pre {_LIVE_TRANSFORM!r} transform without "
-                    "'fs_hz'. The live runtime cannot know the training-"
-                    "measured raw topic rate — declare fs_hz in the "
-                    "contract so training and deployment design identical "
-                    "filter coefficients."
+                    "'fs_hz'. The live runtime cannot take the rate from an "
+                    "episode's messages, as the conversion does — set fs_hz "
+                    "in the contract to the rate the sensor samples at, so "
+                    "training and deployment design identical filter "
+                    "coefficients."
                 )
             if transform.stage == "post":
                 fs_hz = transform.params.get("fs_hz")
@@ -230,8 +231,8 @@ class LiveAdapter:
         """One :class:`CausalLowpass` per stage:pre causal transform.
 
         Designed with the contract's declared ``fs_hz`` (validated present
-        by ``_validate_stream_transforms``) — the training-measured raw
-        rate, not whatever the live topic happens to publish at. See the
+        by ``_validate_stream_transforms``) — the rate the sensor
+        samples at, not whatever the live topic happens to publish at. See the
         module-level parity discussion in ``causal_lowpass.py``.
         """
         for spec in specs:

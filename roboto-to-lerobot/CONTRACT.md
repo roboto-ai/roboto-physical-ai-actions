@@ -477,6 +477,14 @@ time from the first message to the last. For a topic whose sensor samples
 evenly that is the sensor's rate, also when its messages are logged in pairs
 or bursts.
 
+Missing messages lower the mean rate, and what to do depends on how they are
+missing. After one dropout too short to be refused (below), the messages on
+either side still come at the sensor's rate, so the filter's real cutoff is
+above `cutoff_hz` by the share of the dropout: set `fs_hz` to the rate the
+sensor samples at. When single messages are lost throughout the episode, the
+mean rate is the right one: leave `fs_hz` out, because the sensor's rate would
+put the real cutoff below `cutoff_hz`.
+
 A `stage: pre` filter refuses a topic whose rate is not steady, because its
 mean rate may then not be the sensor's: when the rate of any quarter of the
 episode's messages is more than 10% away from the mean rate, it raises an
@@ -508,7 +516,8 @@ The mean rate differs a little from episode to episode, and the live runtime,
 which never sees the offline episode, cannot recompute it. Declaring `fs_hz`
 freezes the rate into the contract so both sides build identical `sos`
 coefficients; the live adapter refuses to boot a `stage: pre` causal transform
-with no declared `fs_hz`.
+with no declared `fs_hz`. For a topic that loses single messages throughout,
+declare the mean rate at which its messages arrive, not the sensor's rate.
 
 `butterworth_lowpass` vs `butterworth_lowpass_causal`: the zero-phase variant
 (`sosfiltfilt`) has no phase distortion but is *non-causal* — each output
@@ -768,5 +777,6 @@ Tips:
 - If you're chaining transforms that change the time axis, place
   `resample_uniform` first (`stage: pre`) and any low-pass filter after it.
 - On a `stage: pre` low-pass filter, set `fs_hz` if you know the rate the
-  sensor samples at. The filter is then the same in every episode, and a pause
-  in the topic does not stop the conversion.
+  sensor samples at and the topic does not lose single messages throughout. The
+  filter is then the same in every episode, and a pause in the topic does not
+  stop the conversion.
