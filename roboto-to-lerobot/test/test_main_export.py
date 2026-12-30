@@ -763,6 +763,27 @@ def test_episode_that_the_task_topic_leaves_unlabelled_fails_an_export_that_requ
     assert export.created == []
 
 
+def test_topic_that_pauses_fails_an_export_whose_pre_filter_needs_its_rate(export):
+    """The export fails and names the episode, the stream and the remedy, instead of reporting success without the
+    episode."""
+    # Arrange: the joint states pause for 0.4 s, in the second session only.
+    filtered = "    align: {method: hold, tolerance_ms: 200}\n"
+    contract = export.harness.assets.root / _CONTRACT_ASSET
+    contract.write_text(_CONTRACT.replace(
+        filtered, filtered + "    transforms: [{type: butterworth_lowpass, stage: pre, cutoff_hz: 5}]\n",
+    ))
+    (joints,) = export.harness.topics["/joints"]
+    since_start_s = (joints.df.index.asi8 - _T0) / _SECOND
+    joints.df = joints.df[(since_start_s < 2.0) | (since_start_s >= 2.4)]
+
+    # Act
+    with pytest.raises(ValueError, match=r"se_1.*observation\.state.*fs_hz"):
+        export(roboto.CollectionResourceType.Session, _session_sources(0, 1), episode_cache="true")
+
+    # Assert
+    assert export.created == []
+
+
 @pytest.mark.parametrize(
     ("labels", "label", "reported"),
     [("", "default", True), ("labels: {task: {fallback: unlabelled}}\n", "unlabelled", False)],

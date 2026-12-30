@@ -88,6 +88,7 @@ from .stderr_filter import (
     set_libav_log_level,
 )
 from .subtasks import apply_session_subtasks, parse_event_patterns
+from .transforms import UnsteadyRateError
 from .writers import LeRobotWriter
 from .writers.base import EpisodeWriteError
 
@@ -834,8 +835,9 @@ def _run_pool_drain(
     ``RuntimeError`` from :func:`_infrastructure_failure`, which names the
     event. A pool that is already broken when the next task is submitted
     fails the run the same way, naming that task's event. So does an event
-    without the task label its contract requires (``MissingTaskLabelError``).
-    A failure to write an event's episode is recorded as a skip too, unless
+    without the task label its contract requires (``MissingTaskLabelError``),
+    and one with a topic whose rate a ``stage: pre`` filter cannot take from
+    its message times (``UnsteadyRateError``). A failure to write an event's episode is recorded as a skip too, unless
     the writer raises :class:`EpisodeWriteError`, which fails the run.
 
     ``on_episode_saved``, if given, is called with an event's
@@ -967,6 +969,13 @@ def _run_pool_drain(
                 raise MissingTaskLabelError(
                     f"[{_shard_tag(shard_idx)}] Event event_idx={meta.get('event_idx')} "
                     f"(event_id={meta.get('event_id')}) has {exc}."
+                ) from exc
+            except UnsteadyRateError as exc:
+                # The remedy is a change of the contract, not of the data, and
+                # an export that left the event out would report success.
+                raise UnsteadyRateError(
+                    f"[{_shard_tag(shard_idx)}] Event event_idx={meta.get('event_idx')} "
+                    f"(event_id={meta.get('event_id')}) could not be converted. {exc}"
                 ) from exc
             except Exception as exc:
                 _record_skip(

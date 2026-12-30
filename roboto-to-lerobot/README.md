@@ -37,9 +37,10 @@ upload destination, or else into a new dataset (see [Output](#output)).
 > topic. Do not merge its old episodes with new ones. Three more things change:
 >
 > - A filter without `fs_hz` refuses a topic that pauses or changes its rate,
->   and the export leaves that episode out. The export still reports success;
->   the manifest lists the episode under `skipped_events`, with the error class
->   `UnsteadyRateError`. See [the remedies](CONTRACT.md#built-in-transforms).
+>   and the whole export then fails with an `UnsteadyRateError` that names the
+>   event and the stream. A contract that converted such a topic before can
+>   therefore fail now, until you apply one of
+>   [the remedies](CONTRACT.md#built-in-transforms).
 > - `butterworth_lowpass` now uses `fs_hz`, which it ignored before.
 > - `resample_uniform` returns as many samples as the topic has messages, so
 >   the values of streams that use it change slightly.
