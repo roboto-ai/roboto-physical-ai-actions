@@ -11,7 +11,7 @@ from .converters import DECODERS
 from .logger import logger
 from .runtime.image import resize_image
 from .spool import unspool
-from .transforms import apply_transforms
+from .transforms import UnsteadyRateError, apply_transforms, mean_time_step
 from .video import VideoFrameReader, VideoFrameRef
 
 if TYPE_CHECKING:
@@ -221,12 +221,12 @@ def generate_frames(
                 action_scalar[unique_key] = action.get_lerobot_selector_names()
 
     # ── validate timestamps on every loaded stream ────────────────────────
-    # Degenerate timestamps (non-monotonic or all-equal) would silently
-    # produce garbage downstream: pre-transforms divide by median_dt to derive
-    # raw_fs, and merge_onto_timeline's as-of joins resolve every reference
-    # sample within tolerance to the same duplicated source row. Fail loudly
-    # here so the operator knows exactly which stream's source topic has
-    # malformed header stamps.
+    # A stream whose messages all share one time has no rate for a
+    # pre-transform to use, and merge_onto_timeline's as-of joins would resolve
+    # every reference sample within tolerance to the same source row. Fail
+    # loudly here so the operator knows exactly which stream's source topic has
+    # malformed header stamps. One message alone is no fault: a topic may
+    # publish its value once.
     for store_name, store in (
         ("observation", data_collection.observations),
         ("action", data_collection.actions),
@@ -237,15 +237,12 @@ def generate_frames(
             ts = df["timestamp"].values
             if len(ts) < 2:
                 continue
-            median_dt = float(np.median(np.diff(ts)))
-            if median_dt <= 0:
+            if ts.max() == ts.min():
                 raise ValueError(
                     f"{store_name} stream {unique_key!r} has degenerate "
-                    f"timestamps (len={len(ts)}, first={ts[0]}, last={ts[-1]}, "
-                    f"median_dt={median_dt}). Non-monotonic or constant "
-                    f"timestamps would produce undefined results in alignment "
-                    f"and transforms. The source topic likely has malformed "
-                    f"header stamps."
+                    f"timestamps: its {len(ts)} messages all share one time, "
+                    f"{ts[0]}, so it has no rate. The source topic likely has "
+                    f"malformed header stamps."
                 )
 
     # ── apply pre-alignment transforms ────────────────────────────────────
@@ -266,11 +263,15 @@ def generate_frames(
         col = _array_col_name(df)
         stacked = np.stack(df[col].values)  # (T, N)
         ts = df["timestamp"].values
-        # Use the raw signal's actual sampling frequency, not the output fps.
-        # Timestamps are in nanoseconds. Validation above guarantees median_dt > 0.
-        raw_fs = float(1e9 / np.median(np.diff(ts))) if len(ts) > 1 else contract.fps
+        # Use the topic's mean rate, not the output fps. Timestamps are in
+        # nanoseconds, sorted by DataCollection.
+        raw_fs = 1e9 / mean_time_step(ts) if len(ts) > 1 else contract.fps
         logger.info("Applying %d pre-alignment transform(s) to %s", len(pre_specs), spec.unique_key)
-        result = apply_transforms(stacked, pre_specs, raw_fs, timestamps=ts)
+        try:
+            result = apply_transforms(stacked, pre_specs, raw_fs, timestamps=ts)
+        except ValueError as exc:
+            error = UnsteadyRateError if isinstance(exc, UnsteadyRateError) else ValueError
+            raise error(f"Stream {spec.unique_key!r}: {exc}") from exc
         stacked, ts = result  # pre-alignment always receives timestamps
         # Rebuild the DataFrame with (possibly resampled) data & timestamps
         store[spec.unique_key] = pd.DataFrame({

@@ -27,6 +27,31 @@ upload destination, or else into a new dataset (see [Output](#output)).
 > [`labels.subtasks.events`](CONTRACT.md#labelssubtasks) in the contract to
 > the same value, and remove the parameter from invocations and triggers:
 > an export that still receives it fails before it converts anything.
+>
+> `stage: pre` low-pass filters are now designed for the topic's mean rate in
+> the episode. They were designed for its median time step, which is too short
+> for a topic whose messages are logged in pairs or bursts, so the filter cut
+> far below its `cutoff_hz`. If a contract has a `stage: pre`
+> `butterworth_lowpass`, or a `butterworth_lowpass_causal` without `fs_hz`, and
+> no `resample_uniform` before it, convert again any dataset made from such a
+> topic. Do not merge its old episodes with new ones. More things change:
+>
+> - A filter without `fs_hz` refuses a topic that pauses or changes its rate,
+>   and the whole export then fails with an `UnsteadyRateError` that names the
+>   event and the stream. A contract that converted such a topic before can
+>   therefore fail now, until you apply one of
+>   [the remedies](CONTRACT.md#built-in-transforms).
+> - `butterworth_lowpass` now uses `fs_hz`, which it ignored before.
+> - After a dropout too short to be refused, a topic's mean rate is below the
+>   sensor's rate, and the filter's real cutoff is above `cutoff_hz` by the same
+>   share. Setting `fs_hz` to the rate the sensor samples at corrects this. If a
+>   topic instead loses single messages throughout, leave `fs_hz` out: the mean
+>   rate is then the right one, and the sensor's rate would put the cutoff too
+>   low.
+> - `resample_uniform` returns as many samples as the topic has messages, so
+>   the values of streams that use it change: slightly when the signal is
+>   smooth, and more when it is noisy and its message times jitter, because a
+>   frame can then take a neighbouring message.
 
 The Roboto docs also cover this action:
 [Convert Robot Data to a LeRobot Dataset](https://docs.roboto.ai/user-guides/convert-to-lerobot.html)

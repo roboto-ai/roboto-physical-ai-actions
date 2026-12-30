@@ -168,8 +168,8 @@ def _refuse_transforms(key: str, transforms, *, fps: float, is_action: bool) -> 
     refusal below.
 
     For observations, the causal transform additionally must declare
-    ``fs_hz`` when ``stage: pre`` (the raw topic rate training measured is
-    otherwise unknowable to the live runtime), must not declare an
+    ``fs_hz`` when ``stage: pre`` (the live runtime cannot measure a
+    topic's mean rate over an episode, as the conversion does), must not declare an
     ``fs_hz`` that contradicts ``fps`` when ``stage: post`` (post-stage
     transforms always run on the contract-fps timeline), and must not list
     ``columns`` (the live filter runs on every column). Actions accept
@@ -193,10 +193,11 @@ def _refuse_transforms(key: str, transforms, *, fps: float, is_action: bool) -> 
             if transform.stage == "pre" and "fs_hz" not in transform.params:
                 raise GenNodeError(
                     f"Stream '{key}' uses stage:pre '{LIVE_TRANSFORM}' "
-                    "without 'fs_hz'. The live runtime cannot know the "
-                    "training-measured raw topic rate — declare fs_hz in "
-                    "the contract so training and deployment design "
-                    "identical filter coefficients."
+                    "without 'fs_hz'. The live runtime cannot take the rate "
+                    "from an episode's messages, as the conversion does — set "
+                    "fs_hz in the contract to the rate the sensor samples at, "
+                    "so training and deployment design identical filter "
+                    "coefficients."
                 )
             if transform.stage == "post":
                 fs_hz = transform.params.get("fs_hz")

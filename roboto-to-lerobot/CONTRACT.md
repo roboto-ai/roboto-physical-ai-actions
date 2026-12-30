@@ -459,8 +459,8 @@ edge padding is filtered with as much padding as it allows, and a single frame's
 
 | Type                    | Stage     | Params                                            | Description                                                                                                              |
 |-------------------------|-----------|---------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------|
-| `resample_uniform`      | `pre`     | —                                                 | Resamples an irregularly sampled signal onto a uniform grid (median inter-sample interval) using nearest-neighbour.       |
-| `butterworth_lowpass`   | any       | `cutoff_hz` (required), `order` (default `2`)     | Zero-phase Butterworth low-pass filter (uses scipy `sosfiltfilt`).                                                       |
+| `resample_uniform`      | `pre`     | —                                                 | Resamples an irregularly sampled signal onto a uniform grid (mean inter-sample interval, so as many samples as messages) using nearest-neighbour. |
+| `butterworth_lowpass`   | any       | `cutoff_hz` (required), `order` (default `2`), `fs_hz` (optional) | Zero-phase Butterworth low-pass filter (uses scipy `sosfiltfilt`).                                                       |
 | `butterworth_lowpass_causal` | any  | `cutoff_hz` (required), `order` (default `2`), `fs_hz` (optional) | Causal (forward-only) Butterworth low-pass filter (uses scipy `sosfilt`, seeded with `sosfilt_zi` to avoid a startup transient). |
 | `finite_difference`     | any       | —                                                 | Frame-to-frame difference (`out[i] = in[i+1] - in[i]`). Last row is repeated to keep the shape constant.                  |
 | `quaternion_continuity` | `pre`     | —                                                 | Takes 4 quaternion columns, in any order. Negates each quaternion whose dot product with the one before it is negative, so the stream never jumps from q to -q. |
@@ -470,19 +470,54 @@ edge padding is filtered with as much padding as it allows, and a single frame's
 | `polar_to_cartesian`    | `pre`     | `degrees` (default `false`)                       | Takes `[r, theta]`, theta from +x towards +y, and returns `[x, y]`.                                                       |
 | `spherical_to_cartesian` | `pre`    | `degrees` (default `false`)                       | Takes `[r, theta, phi]`, theta the inclination from +z and phi the azimuth from +x towards +y, and returns `[x, y, z]`. |
 
-`fs_hz` (on `butterworth_lowpass_causal` only) declares the sample rate the
-filter is *designed* for, overriding the `fps` the transform would otherwise
-be called with. This is what makes the causal filter reproducible in the
-live runtime: for a `stage: pre` transform, offline training designs the
-filter with the *measured* raw topic rate (see `raw_fs` in `lerobot.py`), a
-number the live runtime — which never sees the offline episode — cannot
-recompute on its own. Declaring `fs_hz` freezes that rate into the contract
-so both sides build identical `sos` coefficients; the live adapter refuses
-to boot a `stage: pre` causal transform with no declared `fs_hz`. When
-`fs_hz` deviates from the stream's actual measured rate by more than 10%, a
-`WARNING` names both numbers — a wrongly declared rate is a silent parity
-break, but a hard error would be too aggressive for streams with
-legitimately irregular timing.
+**The rate a filter is designed for.** A `stage: post` filter is designed for
+`contract.fps`. A `stage: pre` filter is designed for the topic's *mean* rate
+in the episode: the number of time steps between its messages, divided by the
+time from the first message to the last. For a topic whose sensor samples
+evenly that is the sensor's rate, also when its messages are logged in pairs
+or bursts.
+
+Missing messages lower the mean rate, and what to do depends on how they are
+missing. After one dropout too short to be refused (below), the messages on
+either side still come at the sensor's rate, so the filter's real cutoff is
+above `cutoff_hz` by the share of the dropout: set `fs_hz` to the rate the
+sensor samples at. When single messages are lost throughout the episode, the
+mean rate is the right one: leave `fs_hz` out, because the sensor's rate would
+put the real cutoff below `cutoff_hz`.
+
+A `stage: pre` filter refuses a topic whose rate is not steady, because its
+mean rate may then not be the sensor's: when the rate of any quarter of the
+episode's messages is more than 10% away from the mean rate, it raises an
+`UnsteadyRateError` that names the stream. This fails the whole export, where
+other bad data only leaves its episode out, because the remedy is in the
+contract. Either the topic pauses, or its rate changes,
+or its messages are logged in bursts and the episode holds fewer than about 32
+bursts. An episode with fewer than 9 messages of the topic is not checked.
+There are three remedies:
+
+- **Set `fs_hz`** on the filter to the rate the sensor samples at, in Hz. The
+  filter is then designed for that rate and the topic's rate is not checked.
+  Use this for a pause, or for messages logged in bursts.
+- **Put `resample_uniform` before the filter**, only when the sensor's rate
+  itself changes. It fills a pause with repeated values, so `align.tolerance_ms`
+  no longer leaves out the frames inside the pause.
+- **Filter at `stage: post`**, on the reference timeline, whose rate is always
+  `contract.fps`. The cutoff must then be below `contract.fps / 2`, and content
+  above that frequency is not removed before the stream is sampled at
+  `contract.fps`.
+
+`fs_hz` works on both filters. A `WARNING` names both rates when `fs_hz` is
+more than 10% away from the topic's mean rate (from `contract.fps` at
+`stage: post`): that is expected for a topic that pauses, and otherwise a sign
+that `fs_hz` is wrong.
+
+`fs_hz` is also what makes the causal filter reproducible in the live runtime.
+The mean rate differs a little from episode to episode, and the live runtime,
+which never sees the offline episode, cannot recompute it. Declaring `fs_hz`
+freezes the rate into the contract so both sides build identical `sos`
+coefficients; the live adapter refuses to boot a `stage: pre` causal transform
+with no declared `fs_hz`. For a topic that loses single messages throughout,
+declare the mean rate at which its messages arrive, not the sensor's rate.
 
 `butterworth_lowpass` vs `butterworth_lowpass_causal`: the zero-phase variant
 (`sosfiltfilt`) has no phase distortion but is *non-causal* — each output
@@ -496,8 +531,8 @@ that plays no role in the deployed policy's own filtering); prefer
 `butterworth_lowpass_causal` for any stream where training and deployment
 must apply the identical filter. Both raise a `ValueError` naming the
 offending `fs` if `cutoff_hz` is not strictly between `0` and `fs/2`
-(Nyquist) — remember `fs` is the *measured raw rate* for `stage: pre`
-transforms, not `contract.fps` (or the declared `fs_hz`, when set).
+(Nyquist) — remember that for `stage: pre` transforms `fs` is the topic's
+mean rate, not `contract.fps`, and that `fs_hz` replaces either when set.
 
 **Live runtime.** Only `butterworth_lowpass_causal` can run in the live
 runtime (`roboto_to_lerobot.runtime.live_adapter.LiveAdapter`) —
@@ -741,3 +776,7 @@ Tips:
   `linear` only for smooth numeric signals where interpolation is meaningful.
 - If you're chaining transforms that change the time axis, place
   `resample_uniform` first (`stage: pre`) and any low-pass filter after it.
+- On a `stage: pre` low-pass filter, set `fs_hz` if you know the rate the
+  sensor samples at and the topic does not lose single messages throughout. The
+  filter is then the same in every episode, and a pause in the topic does not
+  stop the conversion.

@@ -882,13 +882,13 @@ def collect_topics_from_files(
     True duplicates — same topic name with identical
     ``(start_time, end_time, message_count)`` across multiple files — are
     deduplicated here: one winner (lowest ``file_id``) survives, the rest are
-    dropped. Without this, ``concat+sort`` would produce per-row timestamp
-    multiplicity and trip the degenerate-timestamp guard in ``generate_frames``.
+    dropped. Without this, ``concat+sort`` would give every message twice or
+    more, which multiplies the rate that ``stage: pre`` filters are designed for.
 
     Near-duplicates (same window but ``message_count`` differs by 1-2) are
     intentionally NOT caught — the signature must match exactly. The
-    degenerate-timestamp guard in ``generate_frames`` remains the safety net
-    for malformed single-file streams.
+    degenerate-timestamp guard in ``generate_frames`` does not catch them
+    either: it refuses only a stream whose messages all share one time.
 
     Returns:
         Tuple of:
@@ -1391,7 +1391,7 @@ def _merge_spec_dfs(per_topic: list[pd.DataFrame]) -> pd.DataFrame:
     if not per_topic:
         return pd.DataFrame()
     merged = pd.concat(per_topic, ignore_index=True)
-    return merged.sort_values(by="timestamp").reset_index(drop=True)
+    return merged.sort_values(by="timestamp", kind="stable").reset_index(drop=True)
 
 
 def _merge_video_rows(
@@ -1417,7 +1417,7 @@ def _merge_video_rows(
         return empty
     df = pd.DataFrame(all_rows)
     df["timestamp"] = df["timestamp"].astype("int64")
-    return df.sort_values(by="timestamp").reset_index(drop=True)
+    return df.sort_values(by="timestamp", kind="stable").reset_index(drop=True)
 
 
 class DataCollection:
