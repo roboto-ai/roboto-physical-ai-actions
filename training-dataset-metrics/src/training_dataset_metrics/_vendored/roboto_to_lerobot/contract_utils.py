@@ -23,6 +23,7 @@ License text: ``runtime/LICENSE-rosetta``.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
@@ -34,18 +35,21 @@ import roboto
 import yaml
 
 from . import decoders  # noqa: F401
-from .converters import DECODERS, decode_value
+from .camera_windows import fetch_in_windows, payload_nbytes
+from .converters import DECODERS, POSITIONAL_TYPES, check_positional_width, decode_value
 from .extract import (
     _add_timestamp_column,
     _sanitize_topic_for_key,
     keep_monotonic_timestamps,
+    select_message_field,
 )
+from .spool import SpoolWriter
 from .video import (
     COMPRESSED_VIDEO_MESSAGE_PATHS,
     COMPRESSED_VIDEO_SCHEMAS,
-    decode_video_stream_rows,
     is_compressed_video_schema,
     is_compressed_video_topic,
+    probe_video_stream_rows,
 )
 
 # Maximum threads per ``DataCollection`` for in-event topic fetches. Each
@@ -90,12 +94,12 @@ def _empty_video_df() -> pd.DataFrame:
 
 
 def _empty_video_stream_df() -> pd.DataFrame:
-    """Empty compressed-video DataFrame: one already-decoded ``frame`` per row.
+    """Empty compressed-video DataFrame: one ``frame`` reference per row.
 
-    Compressed-video streams are decoded a whole range at a time (see
-    :py:mod:`roboto_to_lerobot.video`), so their loaded shape carries decoded
-    HWC uint8 RGB arrays rather than the encoded ``format``/``data`` pair the
-    per-message image paths carry.
+    Compressed-video streams are probed a whole range at a time (see
+    :py:mod:`roboto_to_lerobot.video`), so their loaded shape carries a
+    ``VideoFrameRef`` per frame rather than the encoded ``format``/``data``
+    pair the per-message image paths carry.
     """
     return pd.DataFrame({
         "timestamp": pd.Series([], dtype="int64"),
@@ -103,18 +107,63 @@ def _empty_video_stream_df() -> pd.DataFrame:
     })
 
 
-def image_resize(spec: ObservationSpec) -> tuple[int, int] | None:
-    """The ``(height, width)`` an image/video spec's frames must be resized to, if any.
+def image_field(spec: ObservationSpec) -> str | None:
+    """The spec's ``image.field``: where each message of its topic carries the image, or ``None``.
 
-    Returns the contract's values verbatim, deliberately: the compressed-video
-    path resizes at decode time to bound memory, and ``lerobot.generate_frames``
-    resizes again just before ``add_frame`` reading ``image["resize"]`` directly.
-    The second call is a no-op only because both see the same target shape, so
-    this must not normalise what the other side does not.
+    ``None`` means the topic's messages are the images themselves. Otherwise
+    each message is a custom message of the spec's ``type`` that carries a
+    whole camera message of type ``image.type`` at this dotted message path.
     """
-    if spec.image and "resize" in spec.image:
-        height, width = spec.image["resize"]
-        return height, width
+    return (spec.image or {}).get("field")
+
+
+def image_message_type(spec: ObservationSpec) -> str:
+    """The type of the camera message a spec decodes: ``image.type`` if ``image.field`` is set, else ``type``.
+
+    A spec's ``type`` always names what its topic carries. For an image nested
+    in a custom message that is the custom message, and the camera message at
+    ``image.field`` is named by ``image.type``. Everything that handles the
+    camera message (the decoder, the message paths fetched, the routing of
+    compressed video) takes its type from here, never from ``type`` directly.
+
+    ``image.type`` is returned in its ``pkg/msg/Name`` spelling (see
+    :func:`ros2_message_type`), the spelling the decoders are registered under,
+    so a contract may write either spelling.
+    """
+    if image_field(spec) is None:
+        return spec.type
+    return ros2_message_type(spec.image["type"])
+
+
+def ros2_message_type(type_str: str) -> str:
+    """``pkg/Name`` spelled as ``pkg/msg/Name``; any other spelling unchanged.
+
+    Both spellings name the same ROS message type. Roboto records a field's
+    type in the first (``sensor_msgs/CompressedImage``) and a ROS 2 topic's
+    schema in the second (``sensor_msgs/msg/CompressedImage``). Type names are
+    converted to this one spelling before they are compared or looked up in
+    the decoders.
+    """
+    package, slash, name = type_str.partition("/")
+    if slash and package and name and "/" not in name:
+        return f"{package}/msg/{name}"
+    return type_str
+
+
+def _image_message_paths(msg_type: str) -> list[str] | None:
+    """The message paths a camera message of ``msg_type`` is fetched by, or ``None`` if none.
+
+    ``None`` covers file-backed video, which is read as whole frames rather
+    than by message path, and any type that names no image, whose messages are
+    fetched whole.
+    """
+    if is_compressed_video_schema(msg_type):
+        return COMPRESSED_VIDEO_MESSAGE_PATHS
+    msg_type_lower = msg_type.lower()
+    if "compressedimage" in msg_type_lower:
+        return ["header", "format", "data"]
+    if "image" in msg_type_lower:
+        return ["header", "height", "width", "encoding", "data"]
     return None
 
 
@@ -128,14 +177,20 @@ def video_spec_kind(video: ObservationSpec, topic_list: list[Any]) -> str:
     - ``video_file`` — file-backed video (``video``/``avi_video``/``mp4_video``);
       ``topic.get_data()`` yields one still frame per message.
     - ``video_stream`` — compressed video (``foxglove_msgs/msg/CompressedVideo``
-      and friends); a whole range is GOP-decoded at fetch time.
+      and friends); a whole range is probed at fetch time and decoded at write time.
     - ``video_msgs`` — per-message stills (``CompressedImage``, ``Image``).
+
+    For an image nested in a custom message, the camera message's type
+    (``image.type``, see :func:`image_message_type`) decides, not ``type:``.
 
     The topics are consulted, not just the declared ``type:``, because a
     compressed-video topic declared as ``CompressedImage`` would otherwise hand
     single H.264 access units to ``cv2.imdecode``. Detection reads the signals
     Roboto ingestion registers — the representation format and the schema name
-    (see :py:func:`roboto_to_lerobot.video.is_compressed_video_topic`).
+    (see :py:func:`roboto_to_lerobot.video.is_compressed_video_topic`). Those
+    signals describe the topic's own messages, so a nested image skips this
+    check; :func:`_check_nested_images` compares ``image.type`` with the type
+    recorded at its path instead.
 
     Args:
         video: The contract's video spec.
@@ -150,21 +205,22 @@ def video_spec_kind(video: ObservationSpec, topic_list: list[Any]) -> str:
             does not declare it, or if it declares a compressed-video spelling
             that has no registered decoder.
     """
-    if video.type.lower() in _IMAGE_VIDEO_TYPES:
+    msg_type = image_message_type(video)
+    if msg_type.lower() in _IMAGE_VIDEO_TYPES:
         return "video_file"
 
-    if is_compressed_video_schema(video.type):
-        if video.type not in DECODERS:
+    if is_compressed_video_schema(msg_type):
+        if msg_type not in DECODERS:
             raise ValueError(
-                f"Video spec '{video.key}' declares compressed-video type '{video.type}', "
+                f"Video spec '{video.key}' declares compressed-video type '{msg_type}', "
                 f"which has no registered decoder. Use one of: "
                 f"{', '.join(sorted(COMPRESSED_VIDEO_SCHEMAS))}."
             )
         return "video_stream"
 
-    if any(is_compressed_video_topic(topic) for topic in topic_list):
+    if image_field(video) is None and any(is_compressed_video_topic(topic) for topic in topic_list):
         raise ValueError(
-            f"Video spec '{video.key}' declares type '{video.type}', but topic "
+            f"Video spec '{video.key}' declares type '{msg_type}', but topic "
             f"'{video.topic}' stores compressed video (one encoded access unit per "
             f"message, not a still image). Declare it as "
             f"'foxglove_msgs/msg/CompressedVideo' so the frames are GOP-decoded."
@@ -286,14 +342,17 @@ class AlignSpec:
 class TransformSpec:
     """Transform configuration.
 
-    type:   transform name (matches key in the TRANSFORMS registry)
-    params: free-form kwargs forwarded to the transform function
-    stage:  "pre" (before alignment, on raw stream) or "post" (after alignment)
+    type:    transform name (matches key in the TRANSFORMS registry)
+    params:  free-form kwargs forwarded to the transform function
+    stage:   "pre" (before alignment, on raw stream) or "post" (after alignment)
+    columns: positions, in the stream's ``selector.names``, of the columns the
+             transform reads and writes; ``None`` for every column
     """
 
     type: str
     params: dict[str, Any]
     stage: str = "post"
+    columns: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,7 +372,7 @@ class ObservationSpec:
     role: str | None = None
     selector: dict[str, Any] | None = None  # {names: [...]}
     image: dict[str, Any] | None = (
-        None  # {resize:[H,W], encoding:'rgb8'|'bgr8'|'mono8'...}
+        None  # {resize:[H,W], field:'path.to.image', type:'pkg/msg/Image', encoding:'rgb8'|'bgr8'|'mono8'...}
     )
     align: AlignSpec = AlignSpec()
     lerobot_names: list[str] | None = None
@@ -425,6 +484,80 @@ class TaskSpec:
     type: str
 
 
+class MissingTaskLabelError(ValueError):
+    """An episode has no task label and the contract sets ``labels.task.on_missing: error``.
+
+    It fails the run, where an episode with unreadable data is skipped:
+    the contract asked for every episode to be labelled.
+    """
+
+
+TASK_TOPIC_SOURCE = "task_topic"
+_TASK_LABEL_SOURCE_KINDS = (
+    "episode_metadata", "session_metadata", "episode_custom_field", "session_custom_field",
+)
+
+
+class TaskLabelSource(NamedTuple):
+    """One entry of ``labels.task.from`` that reads a record: ``<kind>:<name>``.
+
+    ``name`` is the metadata key or the custom field name. An ``episode_*``
+    kind reads the event of an event episode, a ``session_*`` kind the
+    session of a session episode; each gives nothing for the other kind of
+    episode.
+    """
+
+    kind: str
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class TaskLabelSpec:
+    """Where an episode's LeRobot ``task`` comes from: the contract's ``labels.task`` block.
+
+    ``sources`` are tried in order and the first that gives a value wins.
+    ``task_topic`` says whether the contract's ``tasks:`` stream is read
+    after them. ``fallback`` is the label of an episode none of them
+    labels, or ``None`` when such an episode fails the run
+    (``on_missing: error``). ``fallback_declared`` is whether the contract
+    wrote ``fallback`` or ``on_missing`` itself.
+
+    The defaults are what a contract without a ``labels`` block gets.
+    """
+
+    sources: tuple[TaskLabelSource, ...] = (
+        TaskLabelSource("episode_metadata", "task"),
+        TaskLabelSource("session_metadata", "task"),
+    )
+    task_topic: bool = True
+    fallback: str | None = "default"
+    fallback_declared: bool = False
+
+    def reads(self, kind: str) -> bool:
+        """Whether any source is of ``kind``."""
+        return any(source.kind == kind for source in self.sources)
+
+    def describe_sources(self) -> str:
+        """The sources as the contract spells them, for messages."""
+        spelled = [f"{source.kind}:{source.name}" for source in self.sources]
+        if self.task_topic:
+            spelled.append(TASK_TOPIC_SOURCE)
+        return ", ".join(spelled)
+
+
+@dataclass(frozen=True, slots=True)
+class LabelsSpec:
+    """The contract's ``labels`` block.
+
+    ``subtask_events`` is ``labels.subtasks.events``, which
+    ``subtasks.parse_event_patterns`` reads, or ``None`` when the contract
+    does not set it.
+    """
+
+    task: TaskLabelSpec = TaskLabelSpec()
+    subtask_events: str | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class Contract:
     """Top-level contract describing a policy's ROS 2 I/O surface."""
@@ -438,6 +571,7 @@ class Contract:
     tasks: list[TaskSpec]
     robot_type: str | None = None
     action_lead_steps: int = 0
+    labels: LabelsSpec = LabelsSpec()
 
     @property
     def all_topics(self) -> list[str]:
@@ -446,6 +580,15 @@ class Contract:
         act_topics = [a.topic for a in self.actions]
         video_topics = [v.topic for v in self.videos]
         return obs_topics + act_topics + video_topics
+
+    @property
+    def task_topics(self) -> set[str]:
+        """The topics of the ``tasks:`` stream.
+
+        Unlike :attr:`all_topics`, a recording may lack them: its episodes
+        then get their label from another source, or none.
+        """
+        return {t.topic for t in self.tasks}
 
     def get_lerobot_features(
         self,
@@ -456,9 +599,10 @@ class Contract:
         Args:
             resolved_features: Optional mapping of unique_key -> (num_values, names)
                 discovered at runtime by DataCollection. When present, these
-                override the static selector.names from the contract YAML
-                (which may be empty or refer to array field names rather than
-                individual joint names).
+                override the names the contract YAML gives a spec
+                (``lerobot_names``, or else the topic-prefixed
+                ``selector.names``), which may be empty or refer to array
+                field names rather than individual joint names.
 
         Note:
             Multiple observations/actions with the same base key are concatenated
@@ -489,7 +633,7 @@ class Contract:
                     num_values, names = resolved[unique_key]
                     total_values += num_values
                     all_names.extend(names)
-                elif obs.selector and "names" in obs.selector:
+                else:
                     lr_names = obs.get_lerobot_selector_names()
                     total_values += len(lr_names)
                     all_names.extend(lr_names)
@@ -527,7 +671,7 @@ class Contract:
                     num_values, names = resolved[unique_key]
                     total_values += num_values
                     all_names.extend(names)
-                elif action.selector and "names" in action.selector:
+                else:
                     lr_names = action.get_lerobot_selector_names()
                     total_values += len(lr_names)
                     all_names.extend(lr_names)
@@ -601,6 +745,24 @@ def resolve_role_bindings(
     Specs that already carry a literal ``topic`` (no ``role``) are returned
     unchanged, so legacy contracts pass through untouched.
     """
+    return resolve_role_bindings_for_files(
+        dataset.list_files, contract, scope=f"dataset {dataset.dataset_id}",
+    )
+
+
+def resolve_role_bindings_for_files(
+    list_files: Callable[[], Iterable[roboto.File]],
+    contract: Contract,
+    *,
+    scope: str,
+) -> Contract:
+    """:func:`resolve_role_bindings` over an explicit set of files.
+
+    ``list_files`` is only called when the contract has role-bound specs,
+    so callers can pass an expensive lister without paying for it on
+    literal-topic contracts. ``scope`` names the file set in error messages
+    (e.g. ``"dataset ds_abc"`` or ``"session se_abc"``).
+    """
     from .logger import logger
 
     role_specs: list[tuple[str, Any]] = []
@@ -614,9 +776,9 @@ def resolve_role_bindings(
     if not role_specs:
         return contract
 
-    # Single dataset.list_files pass: bucket every file by its role tag.
+    # Single list_files pass: bucket every file by its role tag.
     files_by_role: dict[str, list] = {}
-    for file in dataset.list_files():
+    for file in list_files():
         md = getattr(file, "metadata", None) or {}
         role = md.get("role") if isinstance(md, dict) else None
         if not role:
@@ -628,13 +790,13 @@ def resolve_role_bindings(
         if len(matches) == 0:
             raise ValueError(
                 f"Role '{spec.role}' (spec key='{spec.key}') not found on any "
-                f"file in dataset {dataset.dataset_id}. Tag files with a "
+                f"file in {scope}. Tag files with a "
                 f"`role` metadata field first."
             )
         if len(matches) > 1:
             raise ValueError(
                 f"Role '{spec.role}' (spec key='{spec.key}') matched "
-                f"{len(matches)} files in dataset {dataset.dataset_id}: "
+                f"{len(matches)} files in {scope}: "
                 f"{[f.relative_path for f in matches]}. Expected exactly 1."
             )
         file = matches[0]
@@ -680,8 +842,39 @@ def collect_topics_from_dataset(
     dataset: roboto.Dataset,
     contract: Contract,
 ) -> tuple[dict[str, list[roboto.Topic]], list[dict]]:
+    """Collect the contract's topics from the files of ``dataset`` that hold one.
+
+    Lists the dataset's topics once to find those files, so that
+    :func:`collect_topics_from_files` lists topics per file (one call per
+    file) only for them; the per-file listing is still needed because only it
+    returns the topics' message paths. Files without a contract topic, such as
+    earlier exports uploaded into the dataset, cost no per-file call. The SDK applies
+    ``include`` on the client, so the dataset-wide listing pages through every
+    topic in the dataset.
+
+    See :func:`collect_topics_from_files` for chunking, dedup, and errors.
     """
-    Collect all topics from a dataset that are mentioned in the contract.
+    contract_file_ids = {
+        t.file_id for t in dataset.get_topics(include=sorted(set(contract.all_topics) | contract.task_topics))
+    }
+    return collect_topics_from_files(
+        (f for f in dataset.list_files() if f.file_id in contract_file_ids),
+        contract,
+        scope=f"Dataset {getattr(dataset, 'dataset_id', '?')}",
+    )
+
+
+def collect_topics_from_files(
+    files: Iterable[roboto.File],
+    contract: Contract,
+    *,
+    scope: str,
+) -> tuple[dict[str, list[roboto.Topic]], list[dict]]:
+    """
+    Collect all topics from ``files`` that are mentioned in the contract.
+
+    ``scope`` names the file set in the summary log line and errors (e.g.
+    ``"Dataset ds_abc"`` or ``"Session se_abc"``).
 
     Chunked recordings — same topic name across multiple files with disjoint
     time ranges — are preserved here and merged later in ``_merge_spec_dfs``
@@ -689,13 +882,13 @@ def collect_topics_from_dataset(
     True duplicates — same topic name with identical
     ``(start_time, end_time, message_count)`` across multiple files — are
     deduplicated here: one winner (lowest ``file_id``) survives, the rest are
-    dropped. Without this, ``concat+sort`` would produce per-row timestamp
-    multiplicity and trip the degenerate-timestamp guard in ``generate_frames``.
+    dropped. Without this, ``concat+sort`` would give every message twice or
+    more, which multiplies the rate that ``stage: pre`` filters are designed for.
 
     Near-duplicates (same window but ``message_count`` differs by 1-2) are
     intentionally NOT caught — the signature must match exactly. The
-    degenerate-timestamp guard in ``generate_frames`` remains the safety net
-    for malformed single-file streams.
+    degenerate-timestamp guard in ``generate_frames`` does not catch them
+    either: it refuses only a stream whose messages all share one time.
 
     Returns:
         Tuple of:
@@ -704,20 +897,24 @@ def collect_topics_from_dataset(
             file), for manifest reporting.
 
     Raises:
-        ValueError: If a required topic from the contract is not found in any file
+        ValueError: If a topic of the contract's observations, actions or
+            videos is not found in any file (a task topic may be absent),
+            or a topic does not carry what a nested image spec declares
+            (see :func:`_check_nested_images`).
     """
     from .logger import logger
 
     contract_topics = set(contract.all_topics)
+    wanted_topics = contract_topics | contract.task_topics
     # name -> list of (topic, file_relative_path); the path is only needed for
     # manifest reporting so we keep it alongside the Topic.
     raw: dict[str, list[tuple[roboto.Topic, str]]] = {}
     files_scanned = 0
 
-    for file in dataset.list_files():
+    for file in files:
         files_scanned += 1
         for topic in file.get_topics():
-            if topic.name in contract_topics:
+            if topic.name in wanted_topics:
                 raw.setdefault(topic.name, []).append((topic, file.relative_path))
                 # Per-(topic, file) finds are visible at DEBUG when a contract
                 # mismatch needs unpicking; the success-path summary log lives
@@ -730,7 +927,7 @@ def collect_topics_from_dataset(
     missing_topics = contract_topics - set(raw.keys())
     if missing_topics:
         raise ValueError(
-            f"The following topics from the contract were not found in the dataset: "
+            f"The following topics from the contract were not found in {scope}: "
             f"{sorted(missing_topics)}"
         )
 
@@ -777,8 +974,10 @@ def collect_topics_from_dataset(
             kept.append(winner)
         topics[name] = kept
 
-    # One summary line per dataset replaces the chatty per-binding /
-    # per-(topic, file) INFO output. dataset_id keeps it greppable when
+    _check_nested_images(contract, topics)
+
+    # One summary line per file set replaces the chatty per-binding /
+    # per-(topic, file) INFO output. ``scope`` keeps it greppable when
     # multiple datasets share a run; chunk_count gives a hint when a
     # multi-file recording fanned out into multiple Topic objects under
     # the same name.
@@ -786,12 +985,77 @@ def collect_topics_from_dataset(
     dedup_dropped = sum(len(g["dropped"]) for g in dedup_groups)
     suffix = f"; deduped {dedup_dropped} duplicate(s)" if dedup_dropped else ""
     logger.info(
-        "Dataset %s: matched %d topic(s) (%d chunk(s)) across %d file(s)%s",
-        getattr(dataset, "dataset_id", "?"),
+        "%s: matched %d topic(s) (%d chunk(s)) across %d file(s)%s",
+        scope,
         len(topics), chunk_count, files_scanned, suffix,
     )
 
     return topics, dedup_groups
+
+
+def _check_nested_images(contract: Contract, topics: dict[str, list[roboto.Topic]]) -> None:
+    """Refuse a nested image spec whose topic does not carry what the spec declares.
+
+    Runs when the topics are collected, before any data is fetched, against
+    each Topic (one per file of a chunked recording) bound to a spec that sets
+    ``image.field``:
+
+    - The Topic's schema name must be the spec's ``type``.
+    - The type Roboto recorded for the message path ``image.field`` must be
+      ``image.type``.
+    - The Topic must have the message paths the fetch will request under
+      ``image.field``. The SDK drops requested paths that a topic lacks instead
+      of reporting them, so without this check the camera would come back
+      empty or fail far from the cause.
+
+    Type names are compared in one spelling (:func:`ros2_message_type`). A
+    check is skipped when the Topic's record lacks what it reads: a schema
+    name, a type for the path, or any message paths.
+
+    Raises:
+        ValueError: Naming the spec, the topic, the type or path declared and
+            what the topic records instead. A missing path's error lists the
+            paths in the topic that have the fields of an ``image.type``
+            message; a path is matched by those fields, not by its type.
+    """
+    for video in contract.videos:
+        field = image_field(video)
+        if field is None:
+            continue
+        msg_type = image_message_type(video)
+        # ``header`` is a struct; only its leaves are guaranteed to be listed.
+        leaves = [path for path in _image_message_paths(msg_type) if path != "header"]
+        for topic in topics.get(video.topic, []):
+            schema_name = topic.schema_name
+            if schema_name and ros2_message_type(schema_name) != ros2_message_type(video.type):
+                raise ValueError(
+                    f"Video spec '{video.key}' declares type '{video.type}' for topic "
+                    f"'{video.topic}', but the topic records type '{schema_name}'. With "
+                    "image.field set, type: names the message the topic carries and "
+                    "image.type names the image message at image.field."
+                )
+            recorded = {record.message_path: record.data_type for record in topic.message_paths}
+            field_type = recorded.get(field)
+            if field_type and ros2_message_type(field_type) != msg_type:
+                raise ValueError(
+                    f"Video spec '{video.key}' declares image.type '{video.image['type']}' "
+                    f"at path '{field}' of topic '{video.topic}', but the topic records "
+                    f"type '{field_type}' at that path."
+                )
+            if not recorded or all(f"{field}.{leaf}" in recorded for leaf in leaves):
+                continue
+            suffix = f".{leaves[0]}"
+            candidates = sorted(
+                prefix
+                for prefix in (path[: -len(suffix)] for path in recorded if path.endswith(suffix))
+                if all(f"{prefix}.{leaf}" in recorded for leaf in leaves)
+            )
+            raise ValueError(
+                f"Video spec '{video.key}' reads a {msg_type} message at path "
+                f"'{field}' of topic '{video.topic}', but that topic lacks the message "
+                f"paths {[f'{field}.{leaf}' for leaf in leaves]}. Paths in this topic "
+                f"with the fields of a {msg_type} message: {candidates or 'none'}."
+            )
 
 
 class _TopicWorkItem(NamedTuple):
@@ -799,15 +1063,17 @@ class _TopicWorkItem(NamedTuple):
 
     ``spec_kind`` selects which fetch shape applies (see :data:`_FETCH_SHAPE`):
     ``"video_file"`` calls ``topic.get_data()`` and yields per-frame rows,
-    ``"video_stream"`` GOP-decodes a compressed-video range into decoded-frame
+    ``"video_stream"`` probes a compressed-video range into frame-reference
     rows, and everything else calls ``topic.get_data_as_df`` and returns the
-    (timestamp-normalised) DataFrame. ``submission_idx`` is a monotonic counter
+    (timestamp-normalised) DataFrame, or for still images nested in one topic
+    a DataFrame per ``image.field``. ``submission_idx`` is a monotonic counter
     assigned in source-order so the fan-out step can reassemble results in
     deterministic source-order — that order is the stable-sort tie-break that
     keeps the post-fetch ``pd.concat`` bit-stable across runs.
 
-    ``resize`` is only set for ``video_stream`` items, whose decode step resizes
-    frames as it produces them.
+    ``field`` is the spec's ``image.field``, the message path of a camera
+    message nested in each message; the spec receives that camera message's
+    fields as if they were top-level.
     """
     spec_kind: Literal["observation", "video_msgs", "video_file", "video_stream", "action", "task"]
     spec_key: str
@@ -817,7 +1083,7 @@ class _TopicWorkItem(NamedTuple):
     end_ns: int
     message_paths_include: list[str] | None
     submission_idx: int
-    resize: tuple[int, int] | None = None
+    field: str | None = None
 
 
 # The result shape each ``spec_kind`` fetches. Two work items may only share one
@@ -826,6 +1092,9 @@ class _TopicWorkItem(NamedTuple):
 _FETCH_SHAPE: dict[str, str] = {
     "video_file": "image_rows",
     "video_stream": "frame_rows",
+    # With a spool, a ``video_msgs`` fetch puts spool references in its
+    # ``data`` column, which an observation on the same topic must not receive.
+    "video_msgs": "image_dataframe",
 }
 
 
@@ -846,42 +1115,86 @@ def _topic_intersects_window(
     return True
 
 
-def _fetch_one(item: _TopicWorkItem) -> Any:
+def _fetch_one(item: _TopicWorkItem, spool: SpoolWriter | None = None, fields: tuple[str, ...] = ()) -> Any:
     """Execute one work item against the roboto SDK.
 
     For ``video_file`` specs the SDK returns ``(timestamp, content_dict)``
     tuples; we eagerly materialise them into ``{timestamp, format, data}``
     row dicts so the result is safe to share across threads and across the
-    later fan-out step. ``video_stream`` specs GOP-decode the range into
-    ``{timestamp, frame}`` row dicts — compressed video has no per-message
-    decode, so the decode has to happen where a whole range is in hand. For
-    every other ``spec_kind`` the result is the DataFrame from
-    ``get_data_as_df``, normalised to int64 ns timestamps.
+    later fan-out step. ``video_stream`` specs probe the range into
+    ``{timestamp, frame}`` row dicts whose ``frame`` is a ``VideoFrameRef``;
+    compressed video cannot be decoded one message at a time, so the probe
+    runs here, where the whole range is read. For every other
+    ``spec_kind`` the result is the DataFrame from ``get_data_as_df``,
+    normalised to int64 ns timestamps.
+
+    The three camera kinds read their range in windows (see
+    :py:mod:`roboto_to_lerobot.camera_windows`) and return what one call over
+    the range returns. With ``spool``, each window's payloads are written to
+    the spool file before the next window is requested: in a ``video_file``
+    or ``video_msgs`` result, each ``data`` value that ``SpoolWriter.put``
+    accepts is replaced by its ``SpoolRef``, and a ``video_stream`` session
+    keeps references to its packets. A camera fetch then holds one window's
+    payloads at a time. Other topics are read in one call.
+
+    ``fields`` are the ``image.field`` s of the still images nested in the
+    topic that share a ``video_msgs`` fetch. Their result is a dict holding,
+    for each field, :func:`select_message_field` of the DataFrame. Each
+    window is split by field before it is spooled, so each nested camera's
+    ``data`` is spooled the way a top-level camera's is.
     """
-    from .logger import logger
-
-    start_time = pd.Timestamp(item.start_ns, unit="ns")
-    end_time = pd.Timestamp(item.end_ns, unit="ns")
-
     if item.spec_kind == "video_stream":
-        return decode_video_stream_rows(
+        return probe_video_stream_rows(
             item.topic,
             item.start_ns,
             item.end_ns,
             topic_name=item.topic_name,
-            resize=item.resize,
+            field=item.field,
+            spool=spool,
         )
-
     if item.spec_kind == "video_file":
-        camera_data = item.topic.get_data(start_time=start_time, end_time=end_time)
+        return [row for rows in _fetch_in_windows(item, _image_rows_fetch(item, spool)) for row in rows]
+    if item.spec_kind == "video_msgs":
+        windows = list(_fetch_in_windows(item, _image_df_fetch(item, spool, fields)))
+        if fields:
+            return {field: _concat_windows([window[field] for window in windows]) for field in fields}
+        return _add_timestamp_column(_concat_windows(windows))
+    return _add_timestamp_column(_get_data_as_df(item, item.start_ns, item.end_ns))
+
+
+def _fetch_in_windows(item: _TopicWorkItem, fetch: Callable[[int, int], tuple[Any, int, int | None]]) -> Iterator[Any]:
+    """Run ``fetch`` over ``item``'s range in windows placed by its topic's recorded span."""
+    return fetch_in_windows(
+        fetch,
+        item.start_ns,
+        item.end_ns,
+        data_start_ns=getattr(item.topic, "start_time", None),
+        data_end_ns=getattr(item.topic, "end_time", None),
+    )
+
+
+def _get_data_as_df(item: _TopicWorkItem, start_ns: int, end_ns: int) -> pd.DataFrame:
+    """``item``'s topic's ``get_data_as_df`` for ``[start_ns, end_ns)``, with its message paths if it has any."""
+    window = {"start_time": pd.Timestamp(start_ns, unit="ns"), "end_time": pd.Timestamp(end_ns, unit="ns")}
+    if item.message_paths_include:
+        return item.topic.get_data_as_df(**window, message_paths_include=item.message_paths_include)
+    return item.topic.get_data_as_df(**window)
+
+
+def _image_rows_fetch(
+    item: _TopicWorkItem, spool: SpoolWriter | None,
+) -> Callable[[int, int], tuple[list[dict], int, int | None]]:
+    """A window fetch for a ``video_file`` item: ``{timestamp, format, data}`` rows from ``topic.get_data``."""
+    from .logger import logger
+
+    def fetch(start_ns: int, end_ns: int) -> tuple[list[dict], int, int | None]:
+        camera_data = item.topic.get_data(
+            start_time=pd.Timestamp(start_ns, unit="ns"), end_time=pd.Timestamp(end_ns, unit="ns"),
+        )
         rows: list[dict] = []
+        payload_bytes = 0
         for timestamp, content_dict in camera_data:
-            if hasattr(timestamp, "value"):
-                ts_ns = timestamp.value
-            elif isinstance(timestamp, pd.Timestamp):
-                ts_ns = timestamp.value
-            else:
-                ts_ns = int(pd.Timestamp(timestamp).value)
+            ts_ns = timestamp.value if hasattr(timestamp, "value") else int(pd.Timestamp(timestamp).value)
 
             image_data = content_dict.get("image")
             if image_data is None:
@@ -891,40 +1204,127 @@ def _fetch_one(item: _TopicWorkItem) -> Any:
                 )
                 continue
 
+            payload_bytes += payload_nbytes(image_data)
             rows.append({
                 "timestamp": ts_ns,
                 "format": "jpeg",
-                "data": image_data,
+                "data": image_data if spool is None else spool.put(image_data),
             })
-        return rows
+        return rows, payload_bytes, rows[0]["timestamp"] if rows else None
 
-    if item.message_paths_include:
-        df = item.topic.get_data_as_df(
-            start_time=start_time,
-            end_time=end_time,
-            message_paths_include=item.message_paths_include,
-        )
-    else:
-        df = item.topic.get_data_as_df(
-            start_time=start_time,
-            end_time=end_time,
-        )
-    return _add_timestamp_column(df)
+    return fetch
+
+
+def _image_df_fetch(
+    item: _TopicWorkItem, spool: SpoolWriter | None, fields: tuple[str, ...] = (),
+) -> Callable[[int, int], tuple[Any, int, int | None]]:
+    """A window fetch for a ``video_msgs`` item: the SDK's DataFrame, its ``data`` spooled if ``spool`` is given.
+
+    With ``fields``, the window is split into each field's camera
+    (:func:`select_message_field`) before anything is spooled, and the fetch
+    returns those DataFrames keyed by field.
+    """
+
+    def fetch(start_ns: int, end_ns: int) -> tuple[Any, int, int | None]:
+        df = _get_data_as_df(item, start_ns, end_ns)
+        if fields:
+            df = _add_timestamp_column(df)
+            cameras: dict[str, pd.DataFrame] = {}
+            payload_bytes = 0
+            for field in fields:
+                cameras[field], nbytes = _spool_camera_data(select_message_field(df, field, item.topic_name), spool)
+                payload_bytes += nbytes
+            return cameras, payload_bytes, int(df["timestamp"].iloc[0]) if len(df) else None
+        if len(df) == 0 or "data" not in df.columns:
+            return df, 0, None
+        df, payload_bytes = _spool_camera_data(df, spool)
+        first_ns = int(_add_timestamp_column(df.iloc[:1])["timestamp"].iloc[0])
+        return df, payload_bytes, first_ns
+
+    return fetch
+
+
+def _spool_camera_data(df: pd.DataFrame, spool: SpoolWriter | None) -> tuple[pd.DataFrame, int]:
+    """``df`` with each ``data`` value that ``SpoolWriter.put`` accepts replaced by its ``SpoolRef``, and its payload bytes.
+
+    Returns ``df`` itself without a spool, and with no payload bytes without
+    a ``data`` column.
+    """
+    if "data" not in df.columns:
+        return df, 0
+    payload_bytes = sum(payload_nbytes(value) for value in df["data"])
+    if spool is not None:
+        # Rebuilt column by column rather than with ``df.assign``: on
+        # pandas 2, the columns ``assign`` keeps can be views of the block
+        # that also holds the old ``data`` column, which would keep every
+        # spooled payload in memory as long as the DataFrame lives.
+        refs = [spool.put(value) for value in df["data"]]
+        df = pd.DataFrame({column: refs if column == "data" else df[column] for column in df.columns}, index=df.index)
+    return df, payload_bytes
+
+
+def _concat_windows(windows: list[pd.DataFrame]) -> pd.DataFrame:
+    """Concatenate one topic's window DataFrames into what one call over their union returns.
+
+    The windows are the SDK's DataFrames, or for a nested still image one
+    camera's :func:`select_message_field` of each.
+
+    A column with no value in a window has a dtype of its own there: on
+    pandas 3 an all-null string column is ``object``, not ``str``, and the
+    concatenated column would be ``object``, holding ``None`` where one call
+    holds NaN. Such a column takes the dtype the column has in the windows
+    where it has values, so its nulls come out as one call's do. Empty
+    windows add no rows and are left out; when every window is empty, the
+    first is returned as it was built.
+    """
+    filled = [window for window in windows if len(window)]
+    if len(filled) <= 1:
+        return filled[0] if filled else windows[0]
+    valued_dtypes: dict[str, set] = {}
+    for window in filled:
+        for column in window.columns:
+            if window[column].notna().any():
+                valued_dtypes.setdefault(column, set()).add(window[column].dtype)
+    aligned = []
+    for window in filled:
+        for column in window.columns:
+            dtypes = valued_dtypes.get(column, set())
+            if len(dtypes) == 1 and window[column].dtype not in dtypes and window[column].isna().all():
+                try:
+                    window = window.astype({column: next(iter(dtypes))})
+                except (TypeError, ValueError):
+                    pass  # e.g. an integer column, which cannot hold a null; left as it is
+        aligned.append(window)
+    return pd.concat(aligned)
 
 
 def _run_topic_fetches(
     items: list[_TopicWorkItem],
     *,
     max_workers: int = _TOPIC_FETCH_THREADS,
+    spool: SpoolWriter | None = None,
 ) -> dict[tuple[str, str], list[Any]]:
     """Fetch every work item concurrently and bucket by ``(spec_kind, spec_key)``.
 
     Items sharing ``(topic_id, start_ns, end_ns, sorted(message_paths), fetch
-    shape, resize)`` collapse to a single fetch whose result fans out to every
+    shape)`` collapse to a single fetch whose result fans out to every
     requester — catches the pathological case of two specs pinned to the same
-    topic without paying for it in the common case. The shape and resize are
-    part of the key because they change what the fetch *returns*: a DataFrame,
-    encoded-image rows, or decoded frames at a particular resolution.
+    topic without paying for it in the common case. The shape is part of the
+    key because it changes what the fetch *returns*: a DataFrame, a camera
+    DataFrame whose ``data`` may hold spool references (one per field for
+    nested still images), encoded-image rows, or compressed-video frame
+    references.
+
+    ``spool`` is handed to every fetch; see :func:`_fetch_one`.
+
+    The key has no ``field``. A nested compressed-video item's message paths
+    already start with its field, so items at different fields never share a
+    decode. Still images nested at different paths of one topic request the
+    same message paths (see :meth:`DataCollection._build_work_list`), so they
+    share one fetch, which is split by field instead: it is handed every
+    requester's ``field``, returns each field's camera DataFrame with its
+    payloads spooled (see :func:`_fetch_one`), and each requester receives
+    its own.
 
     The returned per-spec lists are ordered by ``submission_idx`` so the
     downstream ``pd.concat`` always sees rows in deterministic source-order.
@@ -941,12 +1341,17 @@ def _run_topic_fetches(
             it.end_ns,
             tuple(sorted(it.message_paths_include or ())),
             _FETCH_SHAPE.get(it.spec_kind, "dataframe"),
-            it.resize,
         )
 
     unique: dict[tuple, _TopicWorkItem] = {}
+    # Per fetch, the ``image.field`` of each nested still image it serves, in
+    # request order (a dict as an ordered set).
+    nested_fields: dict[tuple, dict[str, None]] = {}
     for it in items:
-        unique.setdefault(_dedup_key(it), it)
+        key = _dedup_key(it)
+        unique.setdefault(key, it)
+        if it.spec_kind == "video_msgs" and it.field is not None:
+            nested_fields.setdefault(key, {})[it.field] = None
 
     # Cap threads at the number of *distinct* fetches: no point spinning up
     # idle workers, and callers nest this inside a process pool where
@@ -955,7 +1360,7 @@ def _run_topic_fetches(
     results_by_key: dict[tuple, Any] = {}
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {
-            executor.submit(_fetch_one, item): key
+            executor.submit(_fetch_one, item, spool, tuple(nested_fields.get(key, ()))): key
             for key, item in unique.items()
         }
         for fut, key in futures.items():
@@ -964,6 +1369,8 @@ def _run_topic_fetches(
     bucketed: dict[tuple[str, str], list[tuple[int, Any]]] = {}
     for it in items:
         result = results_by_key[_dedup_key(it)]
+        if it.spec_kind == "video_msgs" and it.field is not None:
+            result = result[it.field]
         bucketed.setdefault((it.spec_kind, it.spec_key), []).append(
             (it.submission_idx, result),
         )
@@ -984,7 +1391,7 @@ def _merge_spec_dfs(per_topic: list[pd.DataFrame]) -> pd.DataFrame:
     if not per_topic:
         return pd.DataFrame()
     merged = pd.concat(per_topic, ignore_index=True)
-    return merged.sort_values(by="timestamp").reset_index(drop=True)
+    return merged.sort_values(by="timestamp", kind="stable").reset_index(drop=True)
 
 
 def _merge_video_rows(
@@ -1010,7 +1417,7 @@ def _merge_video_rows(
         return empty
     df = pd.DataFrame(all_rows)
     df["timestamp"] = df["timestamp"].astype("int64")
-    return df.sort_values(by="timestamp").reset_index(drop=True)
+    return df.sort_values(by="timestamp", kind="stable").reset_index(drop=True)
 
 
 class DataCollection:
@@ -1027,6 +1434,7 @@ class DataCollection:
         topics: dict[str, list[roboto.Topic]],
         start_time_ns: int,
         end_time_ns: int,
+        spool: SpoolWriter | None = None,
     ):
         """
         Initialize DataCollection by loading all topics specified in the contract.
@@ -1036,6 +1444,10 @@ class DataCollection:
             topics: Dictionary mapping topic name to list of Topic objects
             start_time_ns: Start time in nanoseconds (for filtering data)
             end_time_ns: End time in nanoseconds (for filtering data)
+            spool: Where to write camera payloads as each fetch returns. The
+                camera data then holds ``SpoolRef`` s, which stay readable
+                until the caller deletes the spool file. Without one, the
+                payloads stay in memory.
         """
         from .logger import logger
 
@@ -1043,6 +1455,7 @@ class DataCollection:
         self.topics = topics
         self.start_time_ns = start_time_ns
         self.end_time_ns = end_time_ns
+        self.spool = spool
         self.observations: dict[str, pd.DataFrame] = {}
         self.videos: dict[str, pd.DataFrame] = {}
         self.actions: dict[str, pd.DataFrame] = {}
@@ -1052,7 +1465,7 @@ class DataCollection:
         self.resolved_features: dict[str, tuple[int, list[str]]] = {}
 
         work_list = self._build_work_list(contract, topics, start_time_ns, end_time_ns)
-        raw_by_spec = _run_topic_fetches(work_list)
+        raw_by_spec = _run_topic_fetches(work_list, spool=spool)
 
         # Fixed loader order (videos → actions → observations → tasks) pins
         # the insertion order of ``self.{videos,actions,observations,tasks}``,
@@ -1083,7 +1496,7 @@ class DataCollection:
         work_list: list[_TopicWorkItem] = []
         submission_idx = 0
 
-        def _append(spec_kind, spec_key, topic_name, topic_list, message_paths, resize=None):
+        def _append(spec_kind, spec_key, topic_name, topic_list, message_paths, field=None):
             nonlocal submission_idx
             for topic in topic_list:
                 if not _topic_intersects_window(topic, start_time_ns, end_time_ns):
@@ -1097,32 +1510,43 @@ class DataCollection:
                     end_ns=end_time_ns,
                     message_paths_include=message_paths,
                     submission_idx=submission_idx,
-                    resize=resize,
+                    field=field,
                 ))
                 submission_idx += 1
 
+        spec_kinds = {
+            video.key: video_spec_kind(video, topics.get(video.topic, []))
+            for video in contract.videos
+        }
+        # Every still image nested in one topic is read by one fetch of all
+        # their message paths, which the fetch splits into one camera per spec.
+        # Each message carries every camera nested in it, and an MCAP-backed
+        # read downloads every message whole whatever paths it requests, so a
+        # fetch per camera would download the topic once per camera.
+        nested_still_paths: dict[str, list[str]] = {}
         for video in contract.videos:
-            msg_type_lower = video.type.lower()
+            field = image_field(video)
+            if field is None or spec_kinds[video.key] != "video_msgs":
+                continue
+            shared = nested_still_paths.setdefault(video.topic, [])
+            for path in _image_message_paths(image_message_type(video)):
+                if f"{field}.{path}" not in shared:
+                    shared.append(f"{field}.{path}")
+
+        for video in contract.videos:
             video_topics = topics.get(video.topic, [])
-            spec_kind = video_spec_kind(video, video_topics)
+            spec_kind = spec_kinds[video.key]
             if spec_kind == "video_file":
                 _append("video_file", video.key, video.topic, video_topics, None)
                 continue
-            if spec_kind == "video_stream":
-                _append(
-                    "video_stream", video.key, video.topic, video_topics,
-                    COMPRESSED_VIDEO_MESSAGE_PATHS, resize=image_resize(video),
-                )
-                continue
-            if "compressedimage" in msg_type_lower:
-                paths = ["header", "format", "data"]
-            elif "image" in msg_type_lower:
-                paths = ["header", "height", "width", "encoding", "data"]
-            else:
-                paths = None
+            paths = _image_message_paths(image_message_type(video))
+            field = image_field(video)
+            if field is not None and spec_kind == "video_msgs":
+                paths = nested_still_paths[video.topic]
+            elif field is not None:
+                paths = [f"{field}.{path}" for path in paths]
             _append(
-                "video_msgs", video.key, video.topic,
-                topics.get(video.topic, []), paths,
+                spec_kind, video.key, video.topic, video_topics, paths, field=field,
             )
 
         for action in contract.actions:
@@ -1163,8 +1587,7 @@ class DataCollection:
             logger.debug("Loading action: %s (unique_key=%s) from topic %s",
                        action.key, unique_key, action.topic)
 
-            selector_names = (action.selector or {}).get("names", [])
-            # LeRobot-facing names (may be overridden by lerobot_names)
+            # LeRobot-facing names: lerobot_names, or the prefixed selector names
             lr_names = action.get_lerobot_selector_names()
 
             try:
@@ -1181,7 +1604,7 @@ class DataCollection:
                 all_timestamps = []
                 all_values = []
 
-                for _, row in raw_df.iterrows():
+                for row in _message_rows(raw_df):
                     decoded = decode_value(row, action)
 
                     # Check if decoder returned flattened structure (e.g., JointTrajectory)
@@ -1193,6 +1616,8 @@ class DataCollection:
                         # Regular decoder - one value per message
                         all_timestamps.append(row["timestamp"])
                         all_values.append(decoded)
+                for value in all_values:
+                    check_positional_width(value, action)
 
                 # Create DataFrame with timestamp + values columns
                 result = pd.DataFrame({
@@ -1212,17 +1637,14 @@ class DataCollection:
                     )
 
                 # Populate resolved_features with LeRobot-facing names
-                if selector_names:
-                    self.resolved_features[unique_key] = (
-                        len(selector_names),
-                        lr_names,
-                    )
+                if lr_names:
+                    self.resolved_features[unique_key] = (len(lr_names), lr_names)
                     logger.debug(
                         "Decoded action %s: %d features, %d rows",
-                        unique_key, len(selector_names), len(result),
+                        unique_key, len(lr_names), len(result),
                     )
                 else:
-                    # Infer width from first row if selector.names is empty
+                    # Infer width from first row if no names label the values
                     width = len(all_values[0]) if all_values else 0
                     self.resolved_features[unique_key] = (width, [])
                     logger.debug(
@@ -1252,8 +1674,7 @@ class DataCollection:
             logger.debug("Loading observation: %s (unique_key=%s) from topic %s",
                        observation.key, unique_key, observation.topic)
 
-            selector_names = (observation.selector or {}).get("names", [])
-            # LeRobot-facing names (may be overridden by lerobot_names)
+            # LeRobot-facing names: lerobot_names, or the prefixed selector names
             lr_names = observation.get_lerobot_selector_names()
 
             try:
@@ -1268,37 +1689,29 @@ class DataCollection:
                     self.observations[unique_key] = pd.DataFrame({"timestamp": []})
                     continue
 
-                # Apply decoder to each message
-                timestamps = []
-                decoded_values = []
-
-                for _, row in raw_df.iterrows():
-                    # The decoder expects the row as a message-like object
-                    # Roboto returns rows with columns like "name", "position", etc.
-                    decoded = decode_value(row, observation)
-                    timestamps.append(row["timestamp"])
-                    decoded_values.append(decoded)
+                # Each row is one message, with columns such as "name" and
+                # "position", which the decoder reads like a message object.
+                decoded_values = [decode_value(row, observation) for row in _message_rows(raw_df)]
+                for value in decoded_values:
+                    check_positional_width(value, observation)
 
                 # Single ``values`` column of per-row numpy arrays — matches
                 # what ``lerobot.generate_frames`` expects when it stacks /
                 # merges array streams onto the reference timeline.
                 result = pd.DataFrame({
-                    "timestamp": timestamps,
-                    "values": decoded_values,  # List of numpy arrays
+                    "timestamp": raw_df["timestamp"].to_numpy(),
+                    "values": decoded_values,
                 })
 
                 # Populate resolved_features with LeRobot-facing names
-                if selector_names:
-                    self.resolved_features[unique_key] = (
-                        len(selector_names),
-                        lr_names,
-                    )
+                if lr_names:
+                    self.resolved_features[unique_key] = (len(lr_names), lr_names)
                     logger.debug(
                         "Decoded observation %s: %d features, %d rows",
-                        unique_key, len(selector_names), len(result),
+                        unique_key, len(lr_names), len(result),
                     )
                 else:
-                    # Infer width from first row if selector.names is empty
+                    # Infer width from first row if no names label the values
                     width = len(decoded_values[0]) if decoded_values else 0
                     self.resolved_features[unique_key] = (width, [])
                     logger.debug(
@@ -1318,8 +1731,9 @@ class DataCollection:
         Routes on :func:`video_spec_kind`:
           - ``video_file`` → rows flattened from ``topic.get_data()`` tuples in
             the fetch step (``video`` / ``avi_video`` / ``mp4_video``).
-          - ``video_stream`` → already-decoded ``{timestamp, frame}`` rows from
-            the compressed-video GOP decode in the fetch step.
+          - ``video_stream`` → ``{timestamp, frame}`` rows from the
+            compressed-video probe in the fetch step, ``frame`` a
+            ``VideoFrameRef``.
           - ``video_msgs`` → the structured message-path DataFrame
             (``CompressedImage``, ``Image``).
         """
@@ -1351,7 +1765,7 @@ class DataCollection:
                             "No compressed-video frames in range for topic: %s", video.topic,
                         )
                     logger.debug(
-                        "Decoded %d frames from %s (compressed video)",
+                        "Probed %d frames from %s (compressed video)",
                         len(data), video.topic,
                     )
                 else:
@@ -1418,19 +1832,21 @@ def resolve_task_label(
 
     Precedence (highest first):
 
-    1. ``metadata_task`` — the Roboto event's own ``task`` metadata field.
-       When present and non-empty this always wins; it is an explicit
-       per-episode annotation and the contract's ``tasks:`` stream is not
-       consulted at all.
+    1. ``metadata_task`` — the label the episode's own record gives
+       (:func:`record_task_label`): by default the ``task`` metadata of
+       the event or session. When present and non-empty this always wins;
+       it is an explicit per-episode annotation and the contract's
+       ``tasks:`` stream is not consulted at all.
     2. The contract's ``tasks:`` stream, when ``metadata_task`` is absent
-       (``None``/empty): the payload of the *first* ``std_msgs/msg/String``
-       message from the *first* declared task spec whose timestamp falls
-       within ``[start_time_ns, end_time_ns]`` (the episode's own window,
-       not the buffered fetch window). If the contract declares more than
-       one task spec, only the first is consulted and a warning names the
-       ignored ones.
-    3. ``"default"``, when neither of the above yields a value (no
-       ``metadata_task``, no ``tasks:`` block, or no in-window message).
+       (``None``/empty) and ``labels.task.from`` ends with ``task_topic``,
+       as it does by default: the payload of the *first*
+       ``std_msgs/msg/String`` message from the *first* declared task spec
+       whose timestamp falls within ``[start_time_ns, end_time_ns]`` (the
+       episode's own window, not the buffered fetch window). If the
+       contract declares more than one task spec, only the first is
+       consulted and a warning names the ignored ones.
+    3. ``labels.task.fallback``, by default ``"default"``, when neither of
+       the above yields a value.
 
     Args:
         contract: The (already role-resolved) contract for this episode's
@@ -1440,17 +1856,20 @@ def resolve_task_label(
             by-window message rows for task spec ``key``.
         start_time_ns: Episode window start (unbuffered).
         end_time_ns: Episode window end (unbuffered).
-        metadata_task: The Roboto event's ``task`` metadata value, if any.
+        metadata_task: The label from the episode's record, if any.
 
     Raises:
         ValueError: The first in-window task message decodes to a
             non-string value.
+        MissingTaskLabelError: Nothing yields a value and the contract
+            sets ``labels.task.on_missing: error``.
     """
     from .logger import logger
 
     if metadata_task:
         return str(metadata_task)
 
+    labels = contract.labels.task
     if contract.tasks:
         if len(contract.tasks) > 1:
             logger.warning(
@@ -1479,7 +1898,12 @@ def resolve_task_label(
                     )
                 return decoded
 
-    return "default"
+    if labels.fallback is None:
+        raise MissingTaskLabelError(
+            f"no task label from any source of labels.task.from ({labels.describe_sources()}), "
+            "and labels.task.on_missing is 'error'"
+        )
+    return labels.fallback
 
 
 def _auto_bounded_tolerance_ms(fps: float) -> float:
@@ -1559,19 +1983,33 @@ def _as_align(
 
 
 def _parse_lerobot_names(
-    selector: dict[str, Any] | None, key: str
+    selector: dict[str, Any] | None, key: str, msg_type: str
 ) -> list[str] | None:
     """Extract and validate ``lerobot_names`` from a selector block.
 
-    Returns ``None`` when no ``lerobot_names`` are specified.
-    Raises ``ValueError`` if the length doesn't match ``selector.names``.
+    Returns ``None`` when no ``lerobot_names`` are specified. With
+    ``selector.names``, raises ``ValueError`` if the lengths differ. Without
+    them, the names label the vector ``msg_type`` decodes to by position;
+    raises ``ValueError`` if ``msg_type`` is not in ``POSITIONAL_TYPES``.
+    Each message's length is checked against the names when it is decoded
+    (:func:`~roboto_to_lerobot.runtime.converters.check_positional_width`).
     """
     if not selector:
         return None
     lr_names = selector.get("lerobot_names")
     if lr_names is None:
         return None
-    sel_names = selector.get("names", [])
+    sel_names = selector.get("names") or []
+    if not sel_names:
+        if lr_names and msg_type not in POSITIONAL_TYPES:
+            raise ValueError(
+                f"Key '{key}' sets selector.lerobot_names without selector.names, "
+                f"which labels the decoded values by position, but type '{msg_type}' "
+                "does not decode to a vector of numbers in a fixed order. Add "
+                "selector.names to choose the values. Types that can be labelled "
+                f"by position: {sorted(POSITIONAL_TYPES)}."
+            )
+        return lr_names
     if len(lr_names) != len(sel_names):
         raise ValueError(
             f"lerobot_names length ({len(lr_names)}) != "
@@ -1641,19 +2079,99 @@ def _as_qos(it: dict[str, Any]) -> QosSpec | None:
     )
 
 
+def _message_rows(raw_df: pd.DataFrame) -> Iterator[pd.Series]:
+    """Yield each message of a fetched topic as a row of its fields, each keeping its own type.
+
+    ``iterrows`` converts every field of a row to one type that all the
+    columns can share. On a topic whose fields are all numbers, one of them a
+    float, that type is float64: an integer field above 2**53, such as the
+    nanosecond timestamp, is rounded, and ``merge_asof`` rejects the float
+    timestamps against the int64 timeline. Casting the frame to ``object``
+    first keeps each field as it was fetched, an int64 field as an exact
+    Python ``int``.
+    """
+    for _, row in raw_df.astype(object).iterrows():
+        yield row
+
+
 def _parse_transforms(it: dict[str, Any]) -> list[TransformSpec] | None:
-    """Extract and parse ``transforms`` from a spec block."""
+    """Parse a spec block's ``transforms``, or return ``None`` when it has none.
+
+    Converts each transform's ``columns`` names to their positions in
+    ``selector.names``. Raises ``ValueError`` for a ``stage`` other than
+    ``pre`` or ``post``, for ``columns`` that is not a non-empty list of
+    distinct names, and for a column name that ``selector.names`` lacks, so a
+    mistyped contract fails when it loads rather than after its data is
+    fetched.
+    """
     raw = it.get("transforms")
     if not raw:
         return None
-    return [
-        TransformSpec(
+    names = list((it.get("selector") or {}).get("names") or [])
+    specs: list[TransformSpec] = []
+    for t in raw:
+        where = f"Stream '{it.get('key', '?')}': transform '{t['type']}'"
+        stage = t.get("stage", "post")
+        if stage not in ("pre", "post"):
+            raise ValueError(f"{where} has stage {stage!r}; use 'pre' or 'post'.")
+        columns = None
+        if "columns" in t:
+            listed = t["columns"]
+            if not isinstance(listed, list) or not listed or len(set(listed)) != len(listed):
+                raise ValueError(f"{where} needs 'columns' as a list of distinct names, got {listed!r}.")
+            unknown = [c for c in listed if c not in names]
+            if unknown:
+                raise ValueError(f"{where} names columns {unknown} that are not in selector.names {names}.")
+            columns = tuple(names.index(c) for c in listed)
+        specs.append(TransformSpec(
             type=t["type"],
-            params={k: v for k, v in t.items() if k not in ("type", "stage")},
-            stage=t.get("stage", "post"),
+            params={k: v for k, v in t.items() if k not in ("type", "stage", "columns")},
+            stage=stage,
+            columns=columns,
+        ))
+    return specs
+
+
+def _check_nested_image(key: str, image: dict[str, Any]) -> None:
+    """Refuse an ``image`` block whose ``field`` and ``type`` do not declare a nested image.
+
+    ``image.field`` and ``image.type`` are set together: the message path of an
+    image nested in the custom message that the spec's ``type`` names, and the
+    type of the image message at that path. Without ``image.field``, the
+    spec's ``type`` names the image message, so ``image.type`` is refused. A
+    message path is field names joined by dots, as Roboto writes message
+    paths. Only image and compressed-video messages are fetched by message
+    path, so any other ``image.type`` is refused; file-backed video, for
+    example, is read as whole frames.
+    """
+    where = f"Video spec '{key}'"
+    if "field" not in image:
+        if "type" in image:
+            raise ValueError(
+                f"{where} sets image.type without image.field. image.type names the "
+                "image message at image.field; an image published as its own message "
+                "is named by type: alone."
+            )
+        return
+    field = image["field"]
+    if not isinstance(field, str) or not all(field.split(".")):
+        raise ValueError(
+            f"{where} has image.field {field!r}; it must be a message path, "
+            "field names joined by dots, such as 'observation.cameras.front'."
         )
-        for t in raw
-    ]
+    if "type" not in image:
+        raise ValueError(
+            f"{where} sets image.field without image.type, the type of the image "
+            "message at that path (such as sensor_msgs/msg/CompressedImage). "
+            "type: names the message the topic carries."
+        )
+    if not isinstance(image["type"], str) or _image_message_paths(image["type"]) is None:
+        raise ValueError(
+            f"{where} sets image.field, which applies only to an image message "
+            "read by message path (sensor_msgs/msg/CompressedImage, "
+            "sensor_msgs/msg/Image, or a compressed-video type), not to "
+            f"image.type '{image['type']}'."
+        )
 
 
 def _spec_origin(spec: Any) -> str:
@@ -1667,6 +2185,147 @@ def _spec_origin(spec: Any) -> str:
     if spec.role is not None:
         return f"role={spec.role!r}"
     return f"topic={spec.topic!r}"
+
+
+def _labels_mapping(value: Any, where: str, allowed: tuple[str, ...]) -> dict[str, Any]:
+    """Return ``value`` as the mapping at ``where``, refusing keys outside ``allowed``."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} must be a mapping whose keys are among {list(allowed)}.")
+    unknown = sorted(set(value) - set(allowed), key=str)
+    if unknown:
+        raise ValueError(
+            f"{where} has key(s) {unknown} that this version of the action does not support; "
+            f"it supports {list(allowed)}."
+        )
+    return value
+
+
+def _parse_labels(block: Any) -> LabelsSpec:
+    """Parse the contract's ``labels`` block; an absent block gives the defaults.
+
+    Every key is checked, and a key or value this version does not support
+    is refused instead of ignored: an ignored label setting would produce a
+    dataset labelled differently from what the contract says.
+    """
+    if block is None:
+        return LabelsSpec()
+    block = _labels_mapping(block, "labels", ("task", "subtasks"))
+
+    task_spec = TaskLabelSpec()
+    if block.get("task") is not None:
+        task = _labels_mapping(block["task"], "labels.task", ("from", "on_missing", "fallback"))
+        sources, task_topic = task_spec.sources, task_spec.task_topic
+        if "from" in task:
+            sources, task_topic = _parse_task_label_sources(task["from"])
+
+        on_missing = task.get("on_missing", "fallback")
+        if on_missing not in ("fallback", "error"):
+            raise ValueError(f"labels.task.on_missing must be 'fallback' or 'error', got {on_missing!r}.")
+        if on_missing == "error" and "fallback" in task:
+            raise ValueError(
+                "labels.task sets both on_missing: error and fallback; with on_missing: error no "
+                "episode gets the fallback, so remove one of them."
+            )
+        fallback = task.get("fallback", task_spec.fallback)
+        if not isinstance(fallback, str) or not fallback.strip():
+            raise ValueError(
+                f"labels.task.fallback must be a non-empty string, got {fallback!r}. "
+                "To fail the export when an episode has no task label, set labels.task.on_missing to 'error'."
+            )
+        task_spec = TaskLabelSpec(
+            sources=sources,
+            task_topic=task_topic,
+            fallback=None if on_missing == "error" else fallback,
+            fallback_declared="fallback" in task or "on_missing" in task,
+        )
+
+    subtask_events = None
+    if block.get("subtasks") is not None:
+        subtasks = _labels_mapping(block["subtasks"], "labels.subtasks", ("events",))
+        subtask_events = subtasks.get("events")
+        if subtask_events is not None and not isinstance(subtask_events, str):
+            raise ValueError(
+                "labels.subtasks.events must be a string of comma-separated patterns, such as "
+                f"'grasp*,!tag:qa', got {subtask_events!r}."
+            )
+    return LabelsSpec(task=task_spec, subtask_events=subtask_events)
+
+
+def _parse_task_label_sources(raw: Any) -> tuple[tuple[TaskLabelSource, ...], bool]:
+    """Parse ``labels.task.from`` into its record sources and whether ``task_topic`` follows them."""
+    spellings = (
+        f"{TASK_TOPIC_SOURCE!r} or '<kind>:<name>' with <kind> one of {list(_TASK_LABEL_SOURCE_KINDS)}"
+    )
+    if not isinstance(raw, list) or not raw or not all(isinstance(entry, str) for entry in raw):
+        raise ValueError(f"labels.task.from must be a non-empty list of sources, each {spellings}.")
+    # The task topic is read with the episode's data, after every record
+    # source is known, so it can only be the last source tried.
+    task_topic = raw[-1].strip() == TASK_TOPIC_SOURCE
+    sources: list[TaskLabelSource] = []
+    for entry in raw[:-1] if task_topic else raw:
+        if entry.strip() == TASK_TOPIC_SOURCE:
+            raise ValueError(f"labels.task.from: {TASK_TOPIC_SOURCE!r} must be the last source, and listed once.")
+        kind, _, name = (part.strip() for part in entry.partition(":"))
+        if kind not in _TASK_LABEL_SOURCE_KINDS or not name:
+            raise ValueError(f"labels.task.from: unknown source {entry!r}; a source is {spellings}.")
+        sources.append(TaskLabelSource(kind, name))
+    return tuple(sources), task_topic
+
+
+def record_task_label(
+    spec: TaskLabelSpec,
+    *,
+    source_type: Literal["event", "session"],
+    source_id: str,
+    metadata: dict[str, Any],
+    custom_fields: dict[str, Any],
+) -> str | None:
+    """Return the task label an episode's own record gives, or ``None`` when it gives none.
+
+    Tries the ``episode_*`` sources of ``spec`` for an event episode and the
+    ``session_*`` sources for a session episode, in order. A metadata value
+    counts when it is truthy and is used as text. A custom field value
+    counts when it is a non-blank string.
+
+    ``custom_fields`` must come from a record read by id: such a record has
+    a key for every custom field the organization defines for that kind of
+    record, set to ``None`` where the record has no value.
+
+    Raises:
+        ValueError: A custom field source names a field ``custom_fields``
+            has no key for, or whose value is not text.
+    """
+    scope = "episode" if source_type == "event" else "session"
+    sources = [source for source in spec.sources if source.kind.startswith(scope)]
+    # Check every custom field source before trying any, even one that an
+    # earlier source makes unnecessary on this record, so that a mistyped
+    # field name fails the export on its first record and not only on a
+    # record that needs the field.
+    for source in sources:
+        if source.kind.endswith("_metadata"):
+            continue
+        if source.name not in custom_fields:
+            raise ValueError(
+                f"labels.task.from names the custom field {source.name!r}, but {source_type} {source_id} "
+                f"has no such field. Define it for {source_type}s in your organization and wait until it "
+                f"is ready, or correct the name; the {source_type}'s custom fields are "
+                f"{sorted(custom_fields)}."
+            )
+        value = custom_fields[source.name]
+        if value is not None and not isinstance(value, str):
+            raise ValueError(
+                f"labels.task.from names the custom field {source.name!r}, whose value on {source_type} "
+                f"{source_id} is a {type(value).__name__} ({value!r}). A task label needs a String or "
+                "Enum custom field."
+            )
+    for source in sources:
+        if source.kind.endswith("_metadata"):
+            value = metadata.get(source.name)
+            if value:
+                return str(value)
+        elif (custom_fields[source.name] or "").strip():
+            return custom_fields[source.name]
+    return None
 
 
 def load_contract(path: Path | str) -> Contract:
@@ -1683,6 +2342,8 @@ def load_contract(path: Path | str) -> Contract:
                 "would like to hear about it — open an issue or a PR at "
                 "https://github.com/roboto-ai/roboto-physical-ai-actions"
             )
+        if image is not None:
+            _check_nested_image(it.get("key", "?"), image)
         is_image = image is not None
         selector = it.get("selector")
         topic, role = _topic_or_role(it, is_image=is_image)
@@ -1694,7 +2355,7 @@ def load_contract(path: Path | str) -> Contract:
             selector=selector,
             image=image,
             align=_as_align(it, fps=fps, is_image=is_image),
-            lerobot_names=_parse_lerobot_names(selector, it["key"]),
+            lerobot_names=_parse_lerobot_names(selector, it["key"], it["type"]),
             transforms=_parse_transforms(it),
             qos=_as_qos(it),
         )
@@ -1723,7 +2384,7 @@ def load_contract(path: Path | str) -> Contract:
             role=role,
             selector=selector,
             align=_as_align(it, fps=fps),
-            lerobot_names=_parse_lerobot_names(selector, it["key"]),
+            lerobot_names=_parse_lerobot_names(selector, it["key"], msg_type),
             transforms=_parse_transforms(it),
             qos=_as_qos(it),
             safety_behavior=safety_behavior,
@@ -1762,6 +2423,7 @@ def load_contract(path: Path | str) -> Contract:
                 f"actions[{idx}] (key {_spec_key_for_error(it)!r}): {e}"
             ) from e
 
+    labels = _parse_labels(d.get("labels"))
     tks = []
     for idx, it in enumerate(d.get("tasks") or []):
         try:
@@ -1802,8 +2464,10 @@ def load_contract(path: Path | str) -> Contract:
         observations=obs,
         videos=videos,
         actions=acts,
-        tasks=tks,
+        # Without ``task_topic`` in ``labels.task.from``, the stream is not read.
+        tasks=tks if labels.task.task_topic else [],
         robot_type=d.get("robot_type"),
         action_lead_steps=int(d.get("action_lead_steps", 0)),
+        labels=labels,
     )
 

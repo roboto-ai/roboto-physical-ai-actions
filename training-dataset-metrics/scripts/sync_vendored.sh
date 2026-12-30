@@ -36,6 +36,8 @@ VENDORED_FILES=(
     logger.py
     lerobot.py
     alignment.py
+    camera_windows.py
+    spool.py
     transforms.py
     video.py
     runtime/__init__.py

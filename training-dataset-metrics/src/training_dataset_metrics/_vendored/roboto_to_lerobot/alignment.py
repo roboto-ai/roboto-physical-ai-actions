@@ -40,7 +40,7 @@ def merge_onto_timeline(
         *base_df* with the requested *value_columns* joined in.
     """
     cols = ["timestamp"] + [c for c in value_columns if c != "timestamp"]
-    src = source_df[cols].copy().sort_values("timestamp")
+    src = source_df[cols].copy().sort_values("timestamp", kind="stable")
 
     tolerance_ns: int | None = None
     if spec.tolerance_ms is not None:
