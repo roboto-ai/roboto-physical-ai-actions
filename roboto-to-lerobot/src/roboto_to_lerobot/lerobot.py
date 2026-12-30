@@ -11,7 +11,7 @@ from .converters import DECODERS
 from .logger import logger
 from .runtime.image import resize_image
 from .spool import unspool
-from .transforms import apply_transforms, mean_time_step
+from .transforms import UnsteadyRateError, apply_transforms, mean_time_step
 from .video import VideoFrameReader, VideoFrameRef
 
 if TYPE_CHECKING:
@@ -270,7 +270,8 @@ def generate_frames(
         try:
             result = apply_transforms(stacked, pre_specs, raw_fs, timestamps=ts)
         except ValueError as exc:
-            raise ValueError(f"Stream {spec.unique_key!r}: {exc}") from exc
+            error = UnsteadyRateError if isinstance(exc, UnsteadyRateError) else ValueError
+            raise error(f"Stream {spec.unique_key!r}: {exc}") from exc
         stacked, ts = result  # pre-alignment always receives timestamps
         # Rebuild the DataFrame with (possibly resampled) data & timestamps
         store[spec.unique_key] = pd.DataFrame({

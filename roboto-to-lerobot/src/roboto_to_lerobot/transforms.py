@@ -192,6 +192,14 @@ def _validate_cutoff_hz(transform_name: str, cutoff_hz: float, fps: float) -> No
 _RATE_TOLERANCE = 0.10
 
 
+class UnsteadyRateError(ValueError):
+    """A filter without ``fs_hz`` cannot take its rate from the topic's message times, because the rate is not steady.
+
+    The remedy is in the contract: state the rate with ``fs_hz``, or change
+    the filter's place in the transforms.
+    """
+
+
 def _check_steady_rate(transform_name: str, timestamps: np.ndarray, mean_rate_hz: float) -> None:
     """Refuse a topic whose messages do not come at a steady rate, because
     their mean rate may then not be the rate the sensor samples at.
@@ -217,7 +225,7 @@ def _check_steady_rate(transform_name: str, timestamps: np.ndarray, mean_rate_hz
             if np.isinf(furthest)
             else f"come at {furthest * mean_rate_hz:.1f} Hz, more than {_RATE_TOLERANCE:.0%} away"
         )
-        raise ValueError(
+        raise UnsteadyRateError(
             f"{transform_name} cannot take the topic's rate from its message "
             f"times, because the message rate is not steady over the episode. "
             f"The mean rate of its {len(timestamps)} messages is "
@@ -236,8 +244,8 @@ def _design_rate_hz(transform_name: str, params: dict, fps: float, timestamps: n
     otherwise ``fps``, the rate of its input.
 
     ``timestamps`` are the input's times at stage ``pre``, and ``None`` at
-    stage ``post``. Raises ``ValueError`` when ``fs_hz`` is not set and the
-    times show no steady rate.
+    stage ``post``. Raises ``UnsteadyRateError`` when ``fs_hz`` is not set and
+    the times show no steady rate.
 
     An ``fs_hz`` more than 10% away from ``fps`` only logs a warning: it is
     right for a topic that pauses, and otherwise a sign of a wrong value.
@@ -280,8 +288,8 @@ def _butterworth_lowpass(
     ``butterworth_lowpass_causal`` instead.
 
     At ``stage: pre`` the filter treats the topic's messages as evenly spaced
-    at the topic's mean rate in the episode, and raises ``ValueError`` when
-    their rate is not steady (see ``_check_steady_rate``).
+    at the topic's mean rate in the episode, and raises
+    ``UnsteadyRateError`` when their rate is not steady (see ``_check_steady_rate``).
 
     Required params:
         cutoff_hz:  filter cutoff frequency (Hz)

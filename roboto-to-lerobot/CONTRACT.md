@@ -479,9 +479,10 @@ or bursts.
 
 A `stage: pre` filter refuses a topic whose rate is not steady, because its
 mean rate may then not be the sensor's: when the rate of any quarter of the
-episode's messages is more than 10% away from the mean rate, it raises a
-`ValueError` that names the stream, and the episode is skipped and listed in
-the manifest's `skipped_events`. Either the topic pauses, or its rate changes,
+episode's messages is more than 10% away from the mean rate, it raises an
+`UnsteadyRateError` that names the stream. The episode is then left out: the
+export still reports success, and the manifest lists the episode under
+`skipped_events`. Either the topic pauses, or its rate changes,
 or its messages are logged in bursts and the episode holds fewer than about 32
 bursts. An episode with fewer than 9 messages of the topic is not checked.
 There are three remedies:
