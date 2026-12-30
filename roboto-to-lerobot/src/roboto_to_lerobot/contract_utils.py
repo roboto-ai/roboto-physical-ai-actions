@@ -1391,7 +1391,7 @@ def _merge_spec_dfs(per_topic: list[pd.DataFrame]) -> pd.DataFrame:
     if not per_topic:
         return pd.DataFrame()
     merged = pd.concat(per_topic, ignore_index=True)
-    return merged.sort_values(by="timestamp").reset_index(drop=True)
+    return merged.sort_values(by="timestamp", kind="stable").reset_index(drop=True)
 
 
 def _merge_video_rows(
@@ -1417,7 +1417,7 @@ def _merge_video_rows(
         return empty
     df = pd.DataFrame(all_rows)
     df["timestamp"] = df["timestamp"].astype("int64")
-    return df.sort_values(by="timestamp").reset_index(drop=True)
+    return df.sort_values(by="timestamp", kind="stable").reset_index(drop=True)
 
 
 class DataCollection:

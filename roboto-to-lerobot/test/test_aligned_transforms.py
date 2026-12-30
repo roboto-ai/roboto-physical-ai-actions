@@ -300,3 +300,22 @@ def test_fs_hz_sets_the_rate_of_a_zero_phase_pre_low_pass(tmp_path):
 
     # Assert: away from the pause and from the end, where the filter has settled.
     assert _amplitude_at_5_hz(values, 1.0, 1.6) == pytest.approx(0.5, abs=0.03)
+
+
+def test_messages_with_one_time_keep_their_order(tmp_path):
+    """``align: hold`` takes the last message logged at a time, also when the topic has thousands of messages."""
+    # Arrange: three messages at each time, valued 0, 1 and 2 in the order they were logged.
+    place = np.arange(1998) % 3
+    df = _topic_df({"fx": place}, logged_s=_SENSOR_S[:1998] - place * 1e-3)
+
+    # Act
+    values = _convert(tmp_path, stream="""
+        - key: observation.state
+          topic: /pose
+          type: string_typed_msg
+          selector: {names: [fx]}
+          align: {method: hold, tolerance_ms: 150}
+    """, df=df)
+
+    # Assert
+    np.testing.assert_array_equal(values[:, 0], 2.0)
